@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
 from starlette.concurrency import run_in_threadpool
 
 from app.core.config import settings
@@ -117,6 +118,11 @@ app.include_router(table_matching.router, prefix=PREFIX, tags=["Table Pair Match
 app.include_router(pair_mapping.router, prefix=PREFIX, tags=["Pair Matching"])
 app.include_router(transformations.router, prefix=PREFIX, tags=["Transformations"])
 app.include_router(migrations.router, prefix=PREFIX, tags=["Migrations"])
+
+
+@app.head("/", include_in_schema=False)
+def root_head():
+    return Response(status_code=200)
 
 
 @app.get("/", tags=["Health"], summary="API Root & Service Discovery")

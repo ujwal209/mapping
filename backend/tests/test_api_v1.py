@@ -413,3 +413,22 @@ def test_render_free_email_uses_https(client, monkeypatch):
     assert message._send_email("recipient@example.com", "Subject", "Text", "<p>Text</p>")
     assert send.call_args.args == ("https://api.resend.com/emails",)
     assert send.call_args.kwargs["json"]["to"] == ["recipient@example.com"]
+
+
+def test_http_monitor_head_endpoints(client, monkeypatch):
+    from app.api.routers import health
+
+    database = MagicMock()
+    monkeypatch.setattr(health.mongo_manager, "get_database", lambda: database)
+
+    for path in ("/", "/api/v1/health", "/api/v1/ready"):
+        result = client.head(path, headers={"User-Agent": "UptimeRobot/2.0"})
+        assert result.status_code == 200
+        assert result.content == b""
+    database.command.assert_called_once_with("ping")
+
+    database.command.side_effect = ServerSelectionTimeoutError("unreachable")
+    result = client.head("/api/v1/ready")
+    assert result.status_code == 503
+    assert result.content == b""
+    assert client.head("/api/v1/health").status_code == 200

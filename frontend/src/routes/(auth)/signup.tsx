@@ -97,6 +97,10 @@ function SignupPage() {
         },
       })
     } catch (err) {
+      if (err instanceof ApiError && (err.code === 'EMAIL_VERIFICATION_REQUIRED' || err.code === 'EMAIL_DELIVERY_FAILED')) {
+        await navigate({ to: '/verify-email', search: { email: email.trim().toLowerCase(), token: '' } })
+        return
+      }
       setError(
         err instanceof ApiError
           ? err.message

@@ -74,9 +74,12 @@ def create_access_token(data: Dict[str, Any], expires_delta: Optional[timedelta]
 def decode_access_token(token: str) -> Dict[str, Any]:
     """
     Decodes and cryptographically validates a JWT bearer token.
-    Raises jwt.PyJWTError if expired, signature invalid, or malformed.
+    Rejects older sessions that were issued before email verification.
     """
-    return jwt.decode(token, settings.JWT_SECRET, algorithms=[settings.JWT_ALGORITHM])
+    claims = jwt.decode(token, settings.JWT_SECRET, algorithms=[settings.JWT_ALGORITHM])
+    if claims.get("is_verified") is False:
+        raise jwt.InvalidTokenError("Email verification is required.")
+    return claims
 
 
 def create_email_token(email: str, token_type: str = "verify", expires_hours: int = 24) -> str:

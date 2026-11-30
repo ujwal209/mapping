@@ -21,7 +21,7 @@ function VerifyEmailPage() {
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(
     search.email
-      ? `We dispatched a verification email to ${search.email}. Confirm using the link in your inbox or paste the token below.`
+      ? `Enter the verification code for ${search.email}, or request a new code below.`
       : null
   );
 

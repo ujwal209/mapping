@@ -34,7 +34,7 @@ def signup(
     existing = store.get_user_by_email(clean_email)
     if existing:
         raise PlatformException(
-            code="USER_ALREADY_EXISTS",
+            code="USER_ALREADY_EXISTS" if existing.is_verified else "EMAIL_VERIFICATION_REQUIRED",
             message=(
                 "An account already exists. Sign in, or reset your password if needed."
                 if existing.is_verified else
@@ -43,6 +43,9 @@ def signup(
             category=ErrorCategory.CONFLICT,
             status_code=409,
         )
+
+    if settings.is_production and not settings.email_configured:
+        raise PlatformException(code="EMAIL_UNAVAILABLE", message="Account email delivery is not configured.", status_code=503)
 
     # Determine tenant — per-organization tenant if provided
     target_tenant = tenant_id or (

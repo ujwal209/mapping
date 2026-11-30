@@ -29,6 +29,7 @@ export interface TokenResponse {
   access_token: string;
   token_type: string;
   expires_in?: number;
+  is_verified?: boolean;
 }
 
 export interface UserProfileResponse {
@@ -42,9 +43,11 @@ export interface UserProfileResponse {
 
 export class ApiError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  readonly code?: string;
+  constructor(message: string, status: number, code?: string) {
     super(message);
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -78,8 +81,10 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
           .join(' • ');
       } else if (typeof data?.message === 'string') {
         detail = data.message;
+      } else if (typeof data?.error?.message === 'string') {
+        detail = data.error.message;
       }
-      throw new ApiError(detail, res.status);
+      throw new ApiError(detail, res.status, data?.code ?? data?.error?.code);
     }
 
     return data as T;

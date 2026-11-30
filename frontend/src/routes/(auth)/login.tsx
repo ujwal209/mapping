@@ -53,7 +53,6 @@ function LoginPage() {
 
   const [stage, setStage] = useState<LoginStage>('idle')
   const [error, setError] = useState<string | null>(null)
-  const [needsVerification, setNeedsVerification] = useState(false)
 
   const isBusy = stage !== 'idle'
 
@@ -62,11 +61,13 @@ function LoginPage() {
     if (isBusy) return
 
     setError(null)
-    setNeedsVerification(false)
     setStage('authenticating')
 
     try {
       const tokenRes = await authApi.login(email.trim(), password)
+      if (tokenRes?.is_verified === false) {
+        throw new ApiError('Verify your email before signing in.', 403, 'EMAIL_VERIFICATION_REQUIRED')
+      }
       if (!tokenRes?.access_token) {
         throw new ApiError('Authentication succeeded but no access token was returned.', 500)
       }
@@ -95,11 +96,8 @@ function LoginPage() {
           : 'Unable to sign in. Please check your credentials and try again.'
       setError(msg)
 
-      if (
-        (err instanceof ApiError && err.status === 403) ||
-        msg.toLowerCase().includes('verif')
-      ) {
-        setNeedsVerification(true)
+      if (err instanceof ApiError && err.code === 'EMAIL_VERIFICATION_REQUIRED') {
+        await navigate({ to: '/verify-email', search: { email: email.trim().toLowerCase(), token: '' } })
       }
     }
   }
@@ -170,15 +168,6 @@ function LoginPage() {
             <AlertTitle className="text-[13px] font-semibold">Sign-in failed</AlertTitle>
             <AlertDescription className="text-[13px]">
               <p>{error}</p>
-              {needsVerification && (
-                <Link
-                  to="/verify-email"
-                  search={{ email: email.trim(), token: '' }}
-                  className="mt-1.5 inline-block font-semibold text-primary underline"
-                >
-                  Complete email verification →
-                </Link>
-              )}
             </AlertDescription>
           </Alert>
         )}

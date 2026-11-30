@@ -32,6 +32,13 @@ def login(req: UserLoginRequest) -> TokenResponse:
             status_code=403,
         )
 
+    if not user.is_verified:
+        raise PlatformException(
+            code="EMAIL_VERIFICATION_REQUIRED",
+            message="Verify your email before signing in.",
+            status_code=403,
+        )
+
     access_token = create_access_token(
         {
             "sub": user.user_id,

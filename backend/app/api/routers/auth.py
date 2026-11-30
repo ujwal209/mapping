@@ -24,7 +24,7 @@ from app.models.canonical import (
     UserProfileResponse, User
 )
 from app.services.auth_service import auth_service
-from app.api.deps import get_current_user
+from app.api.deps import get_current_verified_user
 
 router = APIRouter(prefix="/auth", tags=["User Authentication & Security"])
 
@@ -50,7 +50,6 @@ def signup(
     request: Request,
     x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID", description="Optional tenant boundary override"),
 ):
-    _require_production_email()
     user, verify_token = auth_service.signup(req, tenant_id=x_tenant_id)
     _audit_identity(request, user.tenant_id, user.user_id)
     return {
@@ -183,5 +182,5 @@ def reset_password(req: ResetPasswordRequest, request: Request):
     summary="Get current user profile",
     description="Returns the profile details of the currently authenticated user from the Bearer token.",
 )
-def get_current_user_profile(user: User = Depends(get_current_user)):
+def get_current_user_profile(user: User = Depends(get_current_verified_user)):
     return auth_service.get_user_profile(user.user_id)

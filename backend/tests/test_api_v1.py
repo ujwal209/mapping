@@ -467,3 +467,49 @@ def test_email_service_submits_via_https_relay(monkeypatch):
     assert "from" not in submit.call_args.kwargs["json"]
     submit.return_value.json.return_value = {"accepted": False}
     assert not service._send_email("user@example.com", "Subject", "Text", "<p>Text</p>")
+
+
+def test_unverified_signup_and_login_require_email_verification(client, monkeypatch):
+    from app.api.middleware import request_audit
+    from app.core.security import create_access_token, hash_password
+    from app.db.store import store
+    from app.models.canonical import User
+
+    credentials = {"email": "pending@example.com", "password": "StrongPassword123!"}
+    user = User(
+        email=credentials["email"],
+        hashed_password=hash_password(credentials["password"]),
+        full_name="Pending User",
+        tenant_id="tenant-test",
+        is_verified=False,
+    )
+    monkeypatch.setattr(request_audit.audit_service, "log_event", lambda *args, **kwargs: None)
+    monkeypatch.setattr(request_audit, "_record_personal_activity", lambda *args: None)
+    monkeypatch.setattr(store, "get_user_by_email", lambda email: user if email == user.email else None)
+    signup = client.post("/api/v1/auth/signup", json={**credentials, "full_name": user.full_name})
+    assert signup.status_code == 409
+    assert signup.json()["code"] == "EMAIL_VERIFICATION_REQUIRED"
+
+    login = client.post("/api/v1/auth/login", json=credentials)
+    assert login.status_code == 403
+    assert login.json()["code"] == "EMAIL_VERIFICATION_REQUIRED"
+    assert "access_token" not in login.json()
+
+    wrong_password = client.post("/api/v1/auth/login", json={**credentials, "password": "WrongPassword123!"})
+    assert wrong_password.status_code == 401
+
+    stale_token = create_access_token({
+        "sub": user.user_id,
+        "tenant_id": user.tenant_id,
+        "role": user.role,
+        "is_verified": False,
+    })
+    headers = {"Authorization": f"Bearer {stale_token}"}
+    assert client.get("/api/v1/projects", headers=headers).status_code == 401
+    assert client.get("/api/v1/auth/me", headers=headers).status_code == 401
+
+    user.is_verified = True
+    assert client.post("/api/v1/auth/login", json=credentials).json()["access_token"]
+    duplicate = client.post("/api/v1/auth/signup", json={**credentials, "full_name": user.full_name})
+    assert duplicate.status_code == 409
+    assert duplicate.json()["code"] == "USER_ALREADY_EXISTS"

@@ -93,12 +93,19 @@ function SignupPage() {
         to: '/verify-email',
         search: {
           email: res.email,
-          token: res.verification_token || '',
+          token: '',
         },
       })
     } catch (err) {
       if (err instanceof ApiError && (err.code === 'EMAIL_VERIFICATION_REQUIRED' || err.code === 'EMAIL_DELIVERY_FAILED')) {
-        await navigate({ to: '/verify-email', search: { email: email.trim().toLowerCase(), token: '' } })
+        await navigate({
+          to: '/verify-email',
+          search: {
+            email: email.trim().toLowerCase(),
+            token: '',
+            ...(err.code === 'EMAIL_DELIVERY_FAILED' ? { deliveryFailed: true } : {}),
+          },
+        })
         return
       }
       setError(

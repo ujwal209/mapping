@@ -50,18 +50,17 @@ def signup(
     request: Request,
     x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID", description="Optional tenant boundary override"),
 ):
-    user, verify_token = auth_service.signup(req, tenant_id=x_tenant_id)
+    user, _ = auth_service.signup(req, tenant_id=x_tenant_id)
     _audit_identity(request, user.tenant_id, user.user_id)
     return {
         "status": "success",
-        "message": "User registered successfully. An activation email has been sent to your inbox.",
+        "message": "Your verification email was accepted for delivery.",
         "user_id": user.user_id,
         "email": user.email,
         "full_name": user.full_name,
         "tenant_id": user.tenant_id,
         "role": user.role,
         "is_verified": user.is_verified,
-        **({"verification_token": verify_token} if not settings.is_production else {}),
     }
 
 
@@ -123,13 +122,11 @@ def verify_email_get(request: Request, token: str = Query(..., description="Emai
     description="Dispatches a fresh email verification link and token if the previous one expired.",
 )
 def resend_verification(req: ResendVerificationRequest):
-    _require_production_email()
-    new_token = auth_service.resend_verification(req.email)
+    auth_service.resend_verification(req.email)
     return {
         "status": "success",
-        "message": f"Verification email resent to {req.email}.",
+        "message": "Your new verification email was accepted for delivery. Check your inbox or spam folder.",
         "email": req.email,
-        **({"verification_token": new_token} if not settings.is_production else {}),
     }
 
 

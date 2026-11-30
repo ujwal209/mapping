@@ -1,7 +1,7 @@
 """
 Email Service for User Authentication, Email Verification & Password Reset.
 Utilizes Python smtplib with STARTTLS and Gmail SMTP authentication.
-Includes responsive HTML templates and graceful fallback for testing/offline environments.
+Includes responsive HTML templates.
 """
 
 import smtplib
@@ -179,7 +179,7 @@ This token is valid for 2 hours. If you did not make this request, you can safel
         """
         if not self._is_configured():
             logger.warning("Email delivery is not configured.")
-            return True
+            return False
 
         if settings.EMAIL_TRANSPORT in {"resend", "relay"}:
             relay = settings.EMAIL_TRANSPORT == "relay"

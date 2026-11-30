@@ -32,6 +32,15 @@ from app.models.canonical import UserCreateRequest, UserLoginRequest
 client = TestClient(app)
 
 
+@pytest.fixture(autouse=True)
+def mock_email_delivery(monkeypatch):
+    from app.services.email_service import email_service
+
+    monkeypatch.setattr(type(settings), "email_configured", property(lambda _: True))
+    monkeypatch.setattr(email_service, "send_verification_email", lambda *args: True)
+    monkeypatch.setattr(email_service, "send_password_reset_email", lambda *args: True)
+
+
 def test_user_signup_and_email_verification():
     """
     Test complete signup and verification flow:
@@ -55,13 +64,14 @@ def test_user_signup_and_email_verification():
     signup_data = res.json()
     assert signup_data["email"] == unique_email
     assert signup_data["is_verified"] is False
-    assert "verification_token" in signup_data
-    token = signup_data["verification_token"]
+    assert "verification_token" not in signup_data
 
     # 2. Check store directly
     user_in_db = store.get_user_by_email(unique_email)
     assert user_in_db is not None
     assert user_in_db.is_verified is False
+    token = user_in_db.verification_token
+    assert token
     assert user_in_db.hashed_password != payload["password"]
     assert verify_password(payload["password"], user_in_db.hashed_password)
 
@@ -112,7 +122,8 @@ def test_user_resend_verification():
     # Resend token
     res = client.post("/api/v1/auth/resend-verification", json={"email": unique_email})
     assert res.status_code == 200
-    new_token = res.json()["verification_token"]
+    assert "verification_token" not in res.json()
+    new_token = store.get_user_by_email(unique_email).verification_token
     assert new_token is not None
 
     # Verify with new token

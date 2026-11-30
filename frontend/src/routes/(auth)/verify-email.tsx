@@ -6,6 +6,7 @@ export const Route = createFileRoute('/(auth)/verify-email')({
   validateSearch: (search: Record<string, unknown>) => ({
     email: typeof search.email === 'string' ? search.email : '',
     token: typeof search.token === 'string' ? search.token : '',
+    ...(search.deliveryFailed === true ? { deliveryFailed: true } : {}),
   }),
   component: VerifyEmailPage,
 });
@@ -15,10 +16,12 @@ function VerifyEmailPage() {
   const search = Route.useSearch();
 
   const [email, setEmail] = useState(search.email || '');
-  const [token, setToken] = useState(search.token || '');
+  const [token, setToken] = useState('');
   const [verifying, setVerifying] = useState(false);
   const [resending, setResending] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(
+    search.deliveryFailed ? 'We couldn’t send your verification email. Use Resend email to try again.' : null
+  );
   const [info, setInfo] = useState<string | null>(
     search.email
       ? `Enter the verification code for ${search.email}, or request a new code below.`
@@ -48,7 +51,7 @@ function VerifyEmailPage() {
       setError(
         err instanceof ApiError
           ? err.message
-          : 'Verification token is invalid or expired.'
+          : 'Verification code is invalid or expired.'
       );
     } finally {
       setVerifying(false);
@@ -72,9 +75,6 @@ function VerifyEmailPage() {
     try {
       const res = await authApi.resendVerification(email.trim());
       setInfo(res.message);
-      if (res.verification_token) {
-        setToken(res.verification_token);
-      }
     } catch (err) {
       setError(
         err instanceof ApiError
@@ -119,7 +119,7 @@ function VerifyEmailPage() {
               htmlFor="verify-token"
               className="block text-[14px] font-semibold tracking-[-0.01em] text-foreground"
             >
-              Verification token
+              Verification code
             </label>
             <input
               id="verify-token"
@@ -147,7 +147,7 @@ function VerifyEmailPage() {
             Didn&apos;t receive the verification email?
           </div>
           <p className="mt-[4px] text-[13px] text-muted-foreground">
-            Check your spam folder or dispatch a fresh activation token below.
+            Check your spam folder or request a new verification code.
           </p>
           <div className="mt-[12px] flex flex-col sm:flex-row gap-[8px]">
             <input

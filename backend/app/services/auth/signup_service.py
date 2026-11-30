@@ -27,7 +27,7 @@ def signup(
     - Hashes password with bcrypt.
     - Generates a 6-digit OTP.
     - Sends the OTP via email_service.
-    - Returns (user, otp_code) so callers can echo it in dev/testing.
+    - Returns the account and generated code for internal use.
     """
     clean_email = req.email.lower().strip()
 
@@ -44,8 +44,7 @@ def signup(
             status_code=409,
         )
 
-    if settings.is_production and not settings.email_configured:
-        raise PlatformException(code="EMAIL_UNAVAILABLE", message="Account email delivery is not configured.", status_code=503)
+    _require_verification_email()
 
     # Determine tenant — per-organization tenant if provided
     target_tenant = tenant_id or (
@@ -102,6 +101,7 @@ def resend_verification(email: str) -> str:
             status_code=400,
         )
 
+    _require_verification_email()
     otp = generate_otp_code()
     user.verification_token = otp
     user.updated_at = time.time()
@@ -113,9 +113,18 @@ def resend_verification(email: str) -> str:
     return otp
 
 
+def _require_verification_email() -> None:
+    if not settings.email_configured:
+        raise PlatformException(
+            code="EMAIL_UNAVAILABLE",
+            message="Account email delivery is not configured.",
+            status_code=503,
+        )
+
+
 def _send_verification(email: str, otp: str, name: str) -> None:
     delivered = email_service.send_verification_email(email, otp, name)
-    if not delivered and settings.is_production:
+    if not delivered:
         raise PlatformException(
             code="EMAIL_DELIVERY_FAILED",
             message="The verification email could not be sent. Request a new code from the verification screen.",

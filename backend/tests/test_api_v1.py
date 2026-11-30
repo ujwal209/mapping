@@ -513,3 +513,54 @@ def test_unverified_signup_and_login_require_email_verification(client, monkeypa
     duplicate = client.post("/api/v1/auth/signup", json={**credentials, "full_name": user.full_name})
     assert duplicate.status_code == 409
     assert duplicate.json()["code"] == "USER_ALREADY_EXISTS"
+
+
+def test_verification_responses_require_email_acceptance_and_hide_codes(client, monkeypatch):
+    from app.api.middleware import request_audit
+    from app.core.config import settings
+    from app.db.store import store
+    from app.services.email_service import email_service
+
+    monkeypatch.setattr(request_audit.audit_service, "log_event", lambda *args, **kwargs: None)
+    monkeypatch.setattr(request_audit, "_record_personal_activity", lambda *args: None)
+    monkeypatch.setattr(settings, "ENVIRONMENT", "development")
+    monkeypatch.setattr(store, "ensure_tenant", lambda *args: None)
+
+    users = {}
+
+    def save_user(user):
+        users[user.email] = user
+        return user
+
+    monkeypatch.setattr(store, "get_user_by_email", users.get)
+    monkeypatch.setattr(store, "save_user", save_user)
+    payload = {"email": "pending@example.com", "password": "StrongPassword123!", "full_name": "Pending User"}
+
+    monkeypatch.setattr(type(settings), "email_configured", property(lambda _: False))
+    unavailable = client.post("/api/v1/auth/signup", json=payload)
+    assert unavailable.status_code == 503
+    assert unavailable.json()["code"] == "EMAIL_UNAVAILABLE"
+    assert not users
+
+    monkeypatch.setattr(type(settings), "email_configured", property(lambda _: True))
+    send = MagicMock(side_effect=[False, False, True, True])
+    monkeypatch.setattr(email_service, "send_verification_email", send)
+
+    failed = client.post("/api/v1/auth/signup", json=payload)
+    assert failed.status_code == 503
+    assert failed.json()["code"] == "EMAIL_DELIVERY_FAILED"
+
+    resend_path = "/api/v1/auth/resend-verification"
+    email = {"email": payload["email"]}
+    failed_resend = client.post(resend_path, json=email)
+    assert failed_resend.status_code == 503
+    assert failed_resend.json()["code"] == "EMAIL_DELIVERY_FAILED"
+
+    resent = client.post(resend_path, json=email)
+    assert resent.status_code == 200
+    assert "verification_token" not in resent.json()
+    assert send.call_args.args[1] == users[payload["email"]].verification_token
+
+    fresh_signup = client.post("/api/v1/auth/signup", json={**payload, "email": "another@example.com"})
+    assert fresh_signup.status_code == 201
+    assert "verification_token" not in fresh_signup.json()

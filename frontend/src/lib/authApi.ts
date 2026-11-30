@@ -22,7 +22,6 @@ export interface SignupResponse {
   tenant_id: string;
   role: string;
   is_verified: boolean;
-  verification_token?: string;
 }
 
 export interface TokenResponse {
@@ -51,9 +50,9 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+async function request<T>(path: string, init: RequestInit = {}, timeoutMs = 15000): Promise<T> {
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 15000);
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
     const res = await fetch(`${API_BASE_URL}${path}`, {
@@ -120,7 +119,7 @@ export const authApi = {
         organization: payload.organization,
         role: payload.role,
       }),
-    });
+    }, 40000);
   },
 
   verifyEmail(token: string) {
@@ -141,11 +140,10 @@ export const authApi = {
       status: string;
       message: string;
       email: string;
-      verification_token?: string;
     }>('/auth/resend-verification', {
       method: 'POST',
       body: JSON.stringify({ email }),
-    });
+    }, 40000);
   },
 
   login(email: string, password: string) {

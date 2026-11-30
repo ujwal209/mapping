@@ -16,7 +16,8 @@ Environment variables (production-ready, no hardcoding):
   GEMINI_API_KEYS        comma-separated
   EMAIL / APP_PASSWORD   SMTP auth
   ENVIRONMENT            "production" | "development" | "test"
-  CORS_ORIGINS           JSON list or comma-separated
+  CORS_ALLOW_ALL_ORIGINS Defaults to true for browser clients
+  CORS_ORIGINS           JSON list or comma-separated when allow-all is disabled
 
 The MONGODB_URI may include credentials already (mongodb+srv://user:pass@host/db).
 If MONGODB_USERNAME / MONGODB_PASSWORD are also set and the URI has NO credentials,
@@ -146,6 +147,7 @@ class Settings(BaseSettings):
     # ---------------------------------------------------------
     # CORS — accept JSON list OR comma-separated string
     # ---------------------------------------------------------
+    CORS_ALLOW_ALL_ORIGINS: bool = True
     CORS_ORIGINS: Annotated[List[str], NoDecode] = [
         "http://localhost:3000",
         "http://127.0.0.1:3000",
@@ -182,6 +184,8 @@ class Settings(BaseSettings):
 
     @property
     def allowed_cors_origins(self) -> list[str]:
+        if self.CORS_ALLOW_ALL_ORIGINS:
+            return ["*"]
         origins = (origin.strip().rstrip("/") for origin in [self.FRONTEND_URL, *self.CORS_ORIGINS])
         return list(dict.fromkeys(origin for origin in origins
                                   if origin and (not self.is_production or urlparse(origin).scheme == "https")))
@@ -229,8 +233,8 @@ class Settings(BaseSettings):
         frontend = urlparse(self.FRONTEND_URL)
         if frontend.scheme != "https" or not frontend.hostname or frontend.path not in ("", "/") or frontend.query or frontend.fragment:
             errors.append("FRONTEND_URL must be an HTTPS frontend origin, without a path.")
-        if any("*" in origin for origin in self.CORS_ORIGINS):
-            errors.append("Use explicit CORS origins in production.")
+        if not self.CORS_ALLOW_ALL_ORIGINS and any("*" in origin for origin in self.CORS_ORIGINS):
+            errors.append("Use explicit CORS origins when CORS_ALLOW_ALL_ORIGINS is false.")
         if self.EMAIL_TRANSPORT == "smtp" and bool(self.EMAIL) != bool(self.APP_PASSWORD):
             errors.append("Set both EMAIL and APP_PASSWORD to enable email delivery.")
         if self.EMAIL_TRANSPORT == "resend" and bool(self.RESEND_API_KEY) != bool(self.RESEND_FROM_EMAIL):

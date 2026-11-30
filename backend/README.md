@@ -92,7 +92,9 @@ The blueprint uses Resend over HTTPS because Render Free blocks SMTP.
 Set `GROQ_API_KEYS` and `GEMINI_API_KEYS` for AI features.
 
 On the frontend host, set `VITE_API_URL` to the Render backend HTTPS origin
-and rebuild the frontend. Set any additional trusted frontend origins via `CORS_ORIGINS`.
+and rebuild the frontend. Browser requests can come from any origin, and protected
+routes still require a bearer token. Set `CORS_ALLOW_ALL_ORIGINS=false` and supply
+`CORS_ORIGINS` if you want to restrict browser origins.
 
 Use `/api/v1/ready` to check MongoDB connectivity. Render Free spins down
 after 15 minutes without inbound traffic, so the next request can take about a minute.

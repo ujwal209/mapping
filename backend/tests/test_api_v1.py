@@ -354,13 +354,17 @@ def test_render_production_requires_auth_and_filters_cors(client, monkeypatch):
     config = Settings(_env_file=None, ENVIRONMENT="production", DEBUG=False,
                       MONGODB_URI="mongodb://example:password@localhost/mapping",
                       JWT_SECRET="x" * 40, FRONTEND_URL="https://studio.example.com",
+                      CORS_ALLOW_ALL_ORIGINS=False,
                       CORS_ORIGINS="http://localhost:3000, https://another.example.com")
     config.validate_production_readiness()
     assert config.allowed_cors_origins == ["https://studio.example.com", "https://another.example.com"]
     response = client.options("/api/v1/projects", headers={
-        "Origin": "https://untrusted.example.com", "Access-Control-Request-Method": "GET",
+        "Origin": "https://browser.example.com", "Access-Control-Request-Method": "GET",
+        "Access-Control-Request-Headers": "Authorization, Content-Type",
     })
-    assert "access-control-allow-origin" not in response.headers
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == "*"
+    assert "access-control-allow-credentials" not in response.headers
     monkeypatch.setattr(auth_rbac, "settings", config)
     denied = client.get("/api/v1/projects", headers={"X-User-Role": "Admin"})
     assert denied.status_code == 401

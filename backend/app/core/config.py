@@ -136,11 +136,13 @@ class Settings(BaseSettings):
     # ---------------------------------------------------------
     # SMTP
     # ---------------------------------------------------------
-    EMAIL_TRANSPORT: Literal["smtp", "resend"] = Field(
+    EMAIL_TRANSPORT: Literal["smtp", "resend", "relay"] = Field(
         default_factory=lambda: "resend" if os.getenv("RENDER", "").lower() == "true" else "smtp"
     )
     RESEND_API_KEY: Optional[str] = None
     RESEND_FROM_EMAIL: Optional[str] = None
+    MAIL_RELAY_URL: Optional[str] = None
+    MAIL_RELAY_KEY: Optional[str] = None
     EMAIL: Optional[str] = None
     APP_PASSWORD: Optional[str] = None
     SMTP_HOST: str = "smtp.gmail.com"
@@ -177,6 +179,9 @@ class Settings(BaseSettings):
 
     @property
     def email_configured(self) -> bool:
+        if self.EMAIL_TRANSPORT == "relay":
+            relay = urlparse(self.MAIL_RELAY_URL or "")
+            return relay.scheme == "https" and bool(relay.hostname) and len(self.MAIL_RELAY_KEY or '') >= 32
         if self.EMAIL_TRANSPORT == "resend":
             return bool(self.RESEND_API_KEY and self.RESEND_FROM_EMAIL)
         return bool(self.EMAIL and self.APP_PASSWORD)

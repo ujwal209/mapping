@@ -448,3 +448,22 @@ def test_http_response_reports_app_and_audit_timings(client):
     assert response.status_code == 200
     timing = response.headers["server-timing"]
     assert "app;dur=" in timing and "audit;dur=" in timing
+
+
+def test_email_service_submits_via_https_relay(monkeypatch):
+    from app.services import email_service
+
+    monkeypatch.setattr(email_service.settings, "EMAIL_TRANSPORT", "relay")
+    monkeypatch.setattr(email_service.settings, "MAIL_RELAY_URL", "https://relay.example.com/api/send")
+    monkeypatch.setattr(email_service.settings, "MAIL_RELAY_KEY", "x" * 32)
+    submit = MagicMock()
+    submit.return_value.json.return_value = {"accepted": True}
+    monkeypatch.setattr(email_service.httpx, "post", submit)
+    service = email_service.EmailService()
+    assert service._send_email("user@example.com", "Subject", "Text", "<p>Text</p>")
+    assert submit.call_args.args == ("https://relay.example.com/api/send",)
+    assert submit.call_args.kwargs["headers"] == {"Authorization": "Bearer " + "x" * 32}
+    assert submit.call_args.kwargs["json"]["to"] == "user@example.com"
+    assert "from" not in submit.call_args.kwargs["json"]
+    submit.return_value.json.return_value = {"accepted": False}
+    assert not service._send_email("user@example.com", "Subject", "Text", "<p>Text</p>")

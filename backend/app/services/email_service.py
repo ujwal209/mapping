@@ -38,7 +38,7 @@ class EmailService:
         if not self._is_configured():
             logger.warning("SMTP credentials not configured.")
             return False
-        if settings.EMAIL_TRANSPORT == "resend":
+        if settings.EMAIL_TRANSPORT in {"resend", "relay"}:
             # A sending-only key cannot list domains; delivery is verified by a real send.
             return True
         try:
@@ -181,21 +181,31 @@ This token is valid for 2 hours. If you did not make this request, you can safel
             logger.warning("Email delivery is not configured.")
             return True
 
-        if settings.EMAIL_TRANSPORT == "resend":
+        if settings.EMAIL_TRANSPORT in {"resend", "relay"}:
+            relay = settings.EMAIL_TRANSPORT == "relay"
+            url = settings.MAIL_RELAY_URL if relay else "https://api.resend.com/emails"
+            headers = (
+                {"Authorization": f"Bearer {settings.MAIL_RELAY_KEY}"}
+                if relay else {"Authorization": f"Bearer {settings.RESEND_API_KEY}"}
+            )
+            body = {"to": to_email, "subject": subject, "text": plain_text, "html": html_content}
+            if not relay:
+                body.update({"from": settings.RESEND_FROM_EMAIL, "to": [to_email]})
             try:
                 response = httpx.post(
-                    "https://api.resend.com/emails",
-                    headers={"Authorization": f"Bearer {settings.RESEND_API_KEY}"},
-                    json={"from": settings.RESEND_FROM_EMAIL, "to": [to_email],
-                          "subject": subject, "text": plain_text, "html": html_content},
-                    timeout=12,
+                    url,
+                    headers=headers,
+                    json=body,
+                    timeout=32 if relay else 12,
                 )
                 response.raise_for_status()
-                return True
+                return not relay or response.json().get("accepted") is True
             except httpx.HTTPStatusError as exc:
                 logger.warning("Email provider rejected the request (HTTP %d).", exc.response.status_code)
             except httpx.RequestError:
                 logger.warning("Could not reach the email provider.")
+            except (ValueError, AttributeError):
+                logger.warning("Email relay returned an invalid response.")
             return False
 
         try:

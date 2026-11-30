@@ -3,6 +3,7 @@ AI-Powered Ontology-Driven Data Migration Platform — FastAPI Application Entry
 """
 
 from contextlib import asynccontextmanager
+from time import perf_counter
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -73,12 +74,18 @@ app.add_middleware(CorrelationIdMiddleware)
 
 @app.middleware("http")
 async def audit_requests(request: Request, call_next):
+    started_at = perf_counter()
     try:
         response = await call_next(request)
     except Exception as exc:
         response = await global_exception_handler(request, exc)
+    audit_started_at = perf_counter()
     if not await record_api_action(request, response):
         response.headers["X-Audit-Status"] = "unavailable"
+    response.headers["Server-Timing"] = (
+        f"app;dur={(audit_started_at - started_at) * 1000:.1f}, "
+        f"audit;dur={(perf_counter() - audit_started_at) * 1000:.1f}"
+    )
     return response
 
 
@@ -88,7 +95,7 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
-    expose_headers=["X-Correlation-Id", "X-Tenant-Id", "ETag", "X-Audit-Status"],
+    expose_headers=["X-Correlation-Id", "X-Tenant-Id", "ETag", "X-Audit-Status", "Server-Timing"],
 )
 
 

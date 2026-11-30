@@ -1,3 +1,4 @@
+import asyncio
 import time
 import uuid
 
@@ -46,21 +47,22 @@ async def record_api_action(request, response):
         "source": "api", "project_id": project_id, "streaming": streaming,
     }
     name = getattr(route, "name", "request")
-    if verified and auth and (request.method in {"POST", "PATCH", "PUT", "DELETE"} or name == "verify_email_get"):
-        try:
-            await run_in_threadpool(_record_personal_activity, auth, name, status_code)
-        except Exception:
-            logger.error("Could not record personal activity for %s", name)
-    try:
-        await run_in_threadpool(
+    writes = [
+        run_in_threadpool(
             audit_service.log_event,
             auth.tenant_id if verified and auth else "tenant-default",
             auth.user_id if verified and auth else "unverified",
             f"{request.method} {getattr(route, 'name', 'request')}",
             pattern.removeprefix(prefix), response.headers.get("X-Correlation-Id", "")[:128],
             metadata=metadata,
-        )
-        return True
-    except Exception:
+        ),
+    ]
+    if verified and auth and (request.method in {"POST", "PATCH", "PUT", "DELETE"} or name == "verify_email_get"):
+        writes.append(run_in_threadpool(_record_personal_activity, auth, name, status_code))
+    results = await asyncio.gather(*writes, return_exceptions=True)
+    if len(results) > 1 and isinstance(results[1], Exception):
+        logger.error("Could not record personal activity for %s", name)
+    if isinstance(results[0], Exception):
         logger.error("Could not persist audit record for %s %s (%d)", request.method, pattern, status_code)
         return False
+    return True

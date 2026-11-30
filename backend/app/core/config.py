@@ -24,6 +24,7 @@ If MONGODB_USERNAME / MONGODB_PASSWORD are also set and the URI has NO credentia
 they are injected automatically. If the URI already contains credentials, they win.
 """
 
+import os
 import secrets
 from pathlib import Path
 from typing import Annotated, List, Literal, Optional
@@ -135,7 +136,9 @@ class Settings(BaseSettings):
     # ---------------------------------------------------------
     # SMTP
     # ---------------------------------------------------------
-    EMAIL_TRANSPORT: Literal["smtp", "resend"] = "smtp"
+    EMAIL_TRANSPORT: Literal["smtp", "resend"] = Field(
+        default_factory=lambda: "resend" if os.getenv("RENDER", "").lower() == "true" else "smtp"
+    )
     RESEND_API_KEY: Optional[str] = None
     RESEND_FROM_EMAIL: Optional[str] = None
     EMAIL: Optional[str] = None

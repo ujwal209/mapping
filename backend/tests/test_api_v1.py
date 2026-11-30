@@ -432,3 +432,19 @@ def test_http_monitor_head_endpoints(client, monkeypatch):
     assert result.status_code == 503
     assert result.content == b""
     assert client.head("/api/v1/health").status_code == 200
+
+
+def test_render_defaults_to_https_email_transport(monkeypatch):
+    from app.core.config import Settings
+
+    monkeypatch.setenv("RENDER", "true")
+    monkeypatch.delenv("EMAIL_TRANSPORT", raising=False)
+    config = Settings(_env_file=None)
+    assert config.EMAIL_TRANSPORT == "resend"
+
+
+def test_http_response_reports_app_and_audit_timings(client):
+    response = client.get("/api/v1/health")
+    assert response.status_code == 200
+    timing = response.headers["server-timing"]
+    assert "app;dur=" in timing and "audit;dur=" in timing

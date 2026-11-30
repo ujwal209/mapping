@@ -31,10 +31,15 @@ def signup(
     """
     clean_email = req.email.lower().strip()
 
-    if store.get_user_by_email(clean_email):
+    existing = store.get_user_by_email(clean_email)
+    if existing:
         raise PlatformException(
             code="USER_ALREADY_EXISTS",
-            message=f"An account with email '{clean_email}' already exists.",
+            message=(
+                "An account already exists. Sign in, or reset your password if needed."
+                if existing.is_verified else
+                "This account is already registered and needs verification. Open Verify Email and request a new code."
+            ),
             category=ErrorCategory.CONFLICT,
             status_code=409,
         )

@@ -1,0 +1,554 @@
+import { WorkspaceLoading } from '@/components/WorkspaceLoading'
+import { CustomSelect } from '@/components/CustomSelect'
+import { useEffect, useMemo, useState } from 'react';
+import { createFileRoute, Link, useNavigate } from '@tanstack/react-router';
+import {
+  ArrowLeft,
+  ArrowRight,
+  Rocket,
+  FileEdit,
+  Layers,
+  AlertTriangle,
+  LoaderCircle,
+} from 'lucide-react';
+import { toast } from 'sonner';
+import { authenticatedFetch, resolveProjectId, API_V1, authHeaders } from '../../../lib/api-config';
+import { migrationsApi, type CreateRunPayload, type MigrationPreflight } from '../../../lib/migrations-api';
+import { pairMappingApi, type PairMappingSet } from '../../../lib/pair-mapping-api';
+
+export const Route = createFileRoute('/(platfrom)/migrations/new')({
+  validateSearch: (search: Record<string, unknown>): { project_id?: string } => ({
+    project_id:
+      typeof search.project_id === 'string' && search.project_id.trim()
+        ? search.project_id.trim()
+        : undefined,
+  }),
+  component: NewMigrationPage,
+});
+
+interface SystemInfo {
+  system_id: string;
+  name: string;
+  connector_type: string;
+  project_id?: string;
+}
+
+function NewMigrationPage() {
+  const search = Route.useSearch();
+  const navigate = useNavigate();
+  const projectId = resolveProjectId(search.project_id ?? null);
+
+  const [loadingSets, setLoadingSets] = useState(true);
+  const [mappingSets, setMappingSets] = useState<PairMappingSet[]>([]);
+  const [selectedSetId, setSelectedSetId] = useState<string>('');
+  const [systemsMap, setSystemsMap] = useState<Record<string, SystemInfo>>({});
+  const [name, setName] = useState('');
+  const [versionTag, setVersionTag] = useState('1.0.0');
+  const [description, setDescription] = useState('');
+  const [reviewMode, setReviewMode] = useState<'STANDARD' | 'STRICT' | 'REHEARSAL'>('STANDARD');
+  const [batchSize, setBatchSize] = useState(1000);
+  const [selectedTables, setSelectedTables] = useState<Record<string, boolean>>({});
+  const [tableLoadModes, setTableLoadModes] = useState<Record<string, 'UPSERT' | 'APPEND' | 'REPLACE'>>({});
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  // Load Mapping Sets & Systems strictly scoped to current user & project
+  useEffect(() => {
+    async function loadData() {
+      setLoadingSets(true);
+      setError(null);
+      try {
+        const sysQuery = projectId ? `?project_id=${encodeURIComponent(projectId)}` : '';
+        const sysRes = await authenticatedFetch(`${API_V1}/systems${sysQuery}`, {
+          headers: authHeaders(),
+        });
+        const sysData = sysRes.ok ? await sysRes.json() : [];
+        const sMap: Record<string, SystemInfo> = {};
+        for (const s of Array.isArray(sysData) ? sysData : []) {
+          if (s.is_deleted || s.deleted_at || s.status === 'DELETED') continue;
+          if (projectId && s.project_id && s.project_id !== projectId) continue;
+          sMap[s.system_id] = {
+            system_id: s.system_id,
+            name: s.name,
+            connector_type: s.connector_type,
+            project_id: s.project_id,
+          };
+        }
+        setSystemsMap(sMap);
+
+        // Fetch pair mapping sets and strictly exclude deleted or cross-project/cross-user sets
+        const rawSets = await pairMappingApi.list(projectId);
+        const validSets = (rawSets || []).filter((s: any) => {
+          const status = String(s.status || '').toUpperCase();
+          if (status === 'DELETED' || status === 'ARCHIVED') return false;
+          if (s.is_deleted === true || Boolean(s.deleted_at)) return false;
+          // Enforce strict project scoping when project_id is present
+          if (projectId && s.project_id && s.project_id !== projectId) return false;
+          // Exclude sets referencing systems that no longer exist for this user/project
+          if (Object.keys(sMap).length > 0) {
+            if (s.source_system_id && !sMap[s.source_system_id]) return false;
+            if (s.target_system_id && !sMap[s.target_system_id]) return false;
+          }
+          return true;
+        });
+
+        setMappingSets(validSets);
+
+        const approved = validSets.filter(set => set.status === 'APPROVED');
+        const first = approved.length === 1 ? approved[0] : undefined;
+        if (first) {
+          setSelectedSetId(first.set_id);
+          setName(first.name ? `${first.name} Migration` : 'Data Pipeline Migration');
+          setVersionTag(first.version_tag || '1.0.0');
+
+          const initialSel: Record<string, boolean> = {};
+          const initialModes: Record<string, 'UPSERT' | 'APPEND' | 'REPLACE'> = {};
+          for (const p of first.pairs || []) {
+            initialSel[p.pair_id] = true;
+            initialModes[p.pair_id] = p.columns.some(column => column.transformation_rule === 'generate_key_integer') ? 'APPEND' : 'UPSERT';
+          }
+          setSelectedTables(initialSel);
+          setTableLoadModes(initialModes);
+        } else {
+          setSelectedSetId('');
+        }
+      } catch (e: any) {
+        setError(e?.message || 'Failed to load mapping sets');
+      } finally {
+        setLoadingSets(false);
+      }
+    }
+    void loadData();
+  }, [projectId]);
+
+  const approvedSets = useMemo(
+    () => mappingSets.filter((s) => s.status === 'APPROVED'),
+    [mappingSets]
+  );
+  const selectedSet = useMemo(
+    () => mappingSets.find((s) => s.set_id === selectedSetId) || null,
+    [mappingSets, selectedSetId]
+  );
+
+  const [preflight, setPreflight] = useState<{ payload: CreateRunPayload; report?: MigrationPreflight; error?: string }>();
+  const preflightPayload = useMemo<CreateRunPayload | null>(() => {
+    if (!selectedSet) return null;
+    const pairs = selectedSet.pairs.filter(pair => selectedTables[pair.pair_id]);
+    if (!pairs.length) return null;
+    return { project_id: projectId, pair_mapping_set_id: selectedSet.set_id, review_mode: reviewMode,
+      included_pair_ids: pairs.map(pair => pair.pair_id),
+      table_load_overrides: pairs.map(pair => ({ source_table: pair.source_table, target_table: pair.target_table,
+        load_mode: tableLoadModes[pair.pair_id] || 'UPSERT' })) };
+  }, [projectId, selectedSet, selectedTables, tableLoadModes, reviewMode]);
+  const [preflightRetry, setPreflightRetry] = useState(0);
+  useEffect(() => {
+    if (!preflightPayload) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      migrationsApi.preflight(preflightPayload, controller.signal).then(report => {
+        if (!controller.signal.aborted) setPreflight({ payload: preflightPayload, report });
+      }).catch(error => {
+        if (!controller.signal.aborted) setPreflight({ payload: preflightPayload, error: error.message });
+      });
+    }, 250);
+    return () => { window.clearTimeout(timer); controller.abort(); };
+  }, [preflightPayload, preflightRetry]);
+  const currentPreflight = preflight?.payload === preflightPayload ? preflight : undefined;
+
+  const handleSelectSet = (setId: string) => {
+    setSelectedSetId(setId);
+    const chosen = mappingSets.find((s) => s.set_id === setId);
+    if (chosen) {
+      setName(chosen.name ? `${chosen.name} Migration` : 'Data Pipeline Migration');
+      setVersionTag(chosen.version_tag || '1.0.0');
+
+      const initialSel: Record<string, boolean> = {};
+      const initialModes: Record<string, 'UPSERT' | 'APPEND' | 'REPLACE'> = {};
+      for (const p of chosen.pairs || []) {
+        initialSel[p.pair_id] = true;
+        initialModes[p.pair_id] = p.columns.some(column => column.transformation_rule === 'generate_key_integer') ? 'APPEND' : 'UPSERT';
+      }
+      setSelectedTables(initialSel);
+      setTableLoadModes(initialModes);
+    }
+  };
+
+  const handleToggleTable = (table: string) => {
+    setSelectedTables((prev) => ({
+      ...prev,
+      [table]: !prev[table],
+    }));
+  };
+
+  const handleSetTableMode = (
+    table: string,
+    mode: 'UPSERT' | 'APPEND' | 'REPLACE'
+  ) => {
+    setTableLoadModes((prev) => ({
+      ...prev,
+      [table]: mode,
+    }));
+  };
+
+  const handleSubmit = async (asDraft: boolean) => {
+    if (!selectedSet) {
+      toast.error('Select an approved column mapping.');
+      return;
+    }
+    if (!asDraft && selectedSet.status !== 'APPROVED') {
+      toast.error(
+        'The selected schema is in DRAFT status. Please click "Approve Schema Now" above, or save as Draft Migration.'
+      );
+      return;
+    }
+    if (!name.trim()) {
+      toast.error('Please provide a migration name.');
+      return;
+    }
+
+    if (!preflightPayload || !currentPreflight?.report?.ready) return;
+
+    setSubmitting(true);
+    setError(null);
+    const payload = { ...preflightPayload, name: name.trim(), description: description.trim(),
+      version_tag: versionTag.trim() || '1.0.0' };
+
+    try {
+      if (asDraft) {
+        const draft = await migrationsApi.createDraft(payload);
+        toast.success('Migration draft created successfully');
+        navigate({
+          to: '/migrations/$id',
+          params: { id: draft.run_id },
+          search: { project_id: projectId },
+        });
+      } else {
+        const run = await migrationsApi.create(payload, batchSize);
+        toast.success('Migration run launched successfully');
+        navigate({
+          to: '/migrations/$id',
+          params: { id: run.run_id },
+          search: { project_id: projectId },
+        });
+      }
+    } catch (e: any) {
+      setError(e?.message || 'Failed to submit migration');
+      toast.error(e?.message || 'Submission failed');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="min-h-[calc(100vh-4rem)] bg-background text-foreground pb-20">
+      <div className="mx-auto max-w-4xl px-4 sm:px-6 lg:px-8 py-8 space-y-6">
+        {/* Header */}
+        <div className="flex items-center gap-3 border-b border-border pb-5">
+          <button
+            type="button"
+            onClick={() =>
+              navigate({
+                to: '/migrations',
+                search: { project_id: projectId },
+              })
+            }
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-border bg-background text-muted-foreground hover:bg-muted transition shadow-xs"
+          >
+            <ArrowLeft className="w-4 h-4" />
+          </button>
+          <div>
+            <h1 className="text-xl font-bold tracking-tight text-foreground">
+              New Migration
+            </h1>
+            <p className="text-xs text-muted-foreground mt-0.5">
+              Choose an approved column mapping, configure the tables to migrate, and launch or save a draft.
+            </p>
+          </div>
+        </div>
+
+        {loadingSets ? (
+          <WorkspaceLoading label="Loading approved mappings…" layout="form" />
+        ) : approvedSets.length === 0 ? (
+          <div className="studio-panel p-10 text-center space-y-3">
+            <Layers className="w-8 h-8 text-muted-foreground mx-auto" />
+            <h3 className="text-sm font-semibold text-foreground">
+              No approved column mappings available
+            </h3>
+            <p className="text-xs text-muted-foreground max-w-sm mx-auto">
+              Before creating a migration, you must generate and approve table-pair mappings for this project.
+            </p>
+            <div className="pt-2">
+              <button
+                type="button"
+                onClick={() =>
+                  navigate({
+                    to: '/schema-mapping',
+                    search: { project_id: projectId },
+                  })
+                }
+                className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-lg bg-slate-900 text-white text-xs font-medium hover:bg-slate-800 transition shadow-xs"
+              >
+                Go to Column Mapping
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="space-y-5">
+            <section className="studio-panel space-y-4 p-5">
+              <div>
+                <h2 className="text-base font-semibold">1. Choose a column mapping</h2>
+                <p className="text-sm text-muted-foreground">Select an approved mapping to load its source, target, and table pairs.</p>
+              </div>
+              <CustomSelect label="Approved column mapping" placeholder="Select an approved column mapping" value={selectedSetId} onChange={handleSelectSet}
+                options={approvedSets.map(set => ({ value: set.set_id, label: set.name || set.set_id,
+                  hint: `${systemsMap[set.source_system_id ?? '']?.name || 'Source'} → ${systemsMap[set.target_system_id ?? '']?.name || 'Target'} · ${set.pairs.length} table pairs` }))} />
+            </section>
+
+            {/* Step 2: Migration Identity */}
+            <div className="studio-panel p-5 space-y-3.5">
+              <div className="flex items-center gap-2 border-b border-border pb-2.5">
+                <span className="flex h-5 w-5 rounded bg-muted text-foreground items-center justify-center text-[11px] font-bold font-mono">
+                  2
+                </span>
+                <h2 className="text-sm font-semibold text-foreground">
+                  Migration Parameters
+                </h2>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+                <div className="sm:col-span-2 space-y-1">
+                  <label className="block text-xs font-medium text-foreground">
+                    Migration Name *
+                  </label>
+                  <input
+                    type="text"
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    placeholder="e.g. Core Database Migration"
+                    className="w-full h-8 rounded-lg border border-border bg-background px-3 text-xs text-foreground placeholder:text-muted-foreground focus:border-border focus:outline-none"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label className="block text-xs font-medium text-foreground">
+                    Version Tag
+                  </label>
+                  <input
+                    type="text"
+                    value={versionTag}
+                    onChange={(e) => setVersionTag(e.target.value)}
+                    placeholder="1.0.0"
+                    className="w-full h-8 rounded-lg border border-border bg-background px-3 text-xs text-foreground font-mono focus:border-border focus:outline-none"
+                  />
+                </div>
+
+                <div className="sm:col-span-3 space-y-1">
+                  <label className="block text-xs font-medium text-foreground">
+                    Description (Optional)
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={description}
+                    onChange={(e) => setDescription(e.target.value)}
+                    placeholder="Optional notes regarding this migration batch."
+                    className="w-full rounded-lg border border-border bg-background p-2.5 text-xs text-foreground placeholder:text-muted-foreground focus:border-border focus:outline-none"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Step 3: Table Selection & Load Mode Matrix */}
+            {selectedSet && selectedSet.pairs && (
+              <div className="studio-panel p-5 space-y-3.5">
+                <div className="flex items-center justify-between border-b border-border pb-2.5">
+                  <div className="flex items-center gap-2">
+                    <span className="flex h-5 w-5 rounded bg-muted text-foreground items-center justify-center text-[11px] font-bold font-mono">
+                      3
+                    </span>
+                    <h2 className="text-sm font-semibold text-foreground">
+                      Table Matrix
+                    </h2>
+                  </div>
+                  <span className="text-xs text-muted-foreground font-mono">
+                    {Object.values(selectedTables).filter(Boolean).length} of{' '}
+                    {selectedSet.pairs.length} selected
+                  </span>
+                </div>
+
+                <div className="divide-y divide-border border border-border rounded-xl overflow-hidden">
+                  {selectedSet.pairs.map((p) => {
+                    const included = !!selectedTables[p.pair_id];
+                    const mode = tableLoadModes[p.pair_id] || 'UPSERT';
+                    const requiresAppend = p.columns.some(column => column.transformation_rule === 'generate_key_integer');
+
+                    return (
+                      <div
+                        key={`${p.source_table}-${p.target_table}`}
+                        className={`p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition ${
+                          included ? 'bg-background' : 'bg-muted opacity-60'
+                        }`}
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={included}
+                            onChange={() => handleToggleTable(p.pair_id)}
+                            className="h-4 w-4 rounded border-border text-foreground focus:ring-slate-900"
+                          />
+                          <div className="space-y-0.5 min-w-0">
+                            <div className="flex items-center gap-2 font-mono text-xs">
+                              <span className="font-semibold text-foreground break-all">
+                                {p.source_table}
+                              </span>
+                              <ArrowRight className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
+                              <span className="font-semibold text-foreground break-all">
+                                {p.target_table}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-muted-foreground">
+                              {p.columns?.length || 0} column rules
+                            </div>
+                          </div>
+                        </div>
+
+                        {included && (
+                          <div className="flex items-center gap-1 self-end sm:self-center">
+                            {(['UPSERT', 'APPEND', 'REPLACE'] as const).filter(mode => !requiresAppend || mode === 'APPEND').map(
+                              (m) => {
+                                const active = mode === m;
+                                return (
+                                  <button
+                                    key={m}
+                                    type="button"
+                                    onClick={() =>
+                                      handleSetTableMode(p.pair_id, m)
+                                    }
+                                    className={`px-2 py-0.5 rounded text-[11px] font-mono font-medium transition ${
+                                      active
+                                        ? 'bg-slate-900 text-white'
+                                        : 'bg-muted text-muted-foreground hover:bg-slate-200'
+                                    }`}
+                                  >
+                                    {m}
+                                  </button>
+                                );
+                              }
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Step 4: Batching & Review Mode */}
+            <div className="studio-panel p-5 space-y-3.5">
+              <div className="flex items-center gap-2 border-b border-border pb-2.5">
+                <span className="flex h-5 w-5 rounded bg-muted text-foreground items-center justify-center text-[11px] font-bold font-mono">
+                  4
+                </span>
+                <h2 className="text-sm font-semibold text-foreground">
+                  Execution Safety & Batching
+                </h2>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div className="space-y-1">
+                  <label className="block text-xs font-medium text-foreground">
+                    Review Gate Policy
+                  </label>
+                  <CustomSelect value={reviewMode} label="Review gate policy"
+                    onChange={(value) => setReviewMode(value === 'STRICT' || value === 'REHEARSAL' ? value : 'STANDARD')}
+                    options={[{ value: 'STANDARD', label: 'Standard', hint: 'Pause for schema anomalies or replace mode' },
+                              { value: 'STRICT', label: 'Strict', hint: 'Always pause at the pre-load review gate' },
+                              { value: 'REHEARSAL', label: 'Rehearsal', hint: 'Stage and validate without writing to the target' }]} />
+                </div>
+
+                <div className="space-y-1">
+                  <label className="block text-xs font-medium text-foreground">
+                    Batch Size (Rows per slice)
+                  </label>
+                  <CustomSelect value={String(batchSize)} label="Batch size" onChange={(value) => setBatchSize(Number(value))}
+                    options={[{ value: '500', label: '500 rows' }, { value: '1000', label: '1,000 rows' }, { value: '2500', label: '2,500 rows' }]} />
+                </div>
+              </div>
+            </div>
+
+            {/* Error banner */}
+            {preflightPayload && <section className="studio-panel space-y-2 p-4" aria-label="Migration preflight">
+              <h2 className="font-semibold">Preflight checks</h2>
+              {!currentPreflight && <p role="status" className="text-sm text-muted-foreground">Checking selected tables…</p>}
+              {currentPreflight?.error && <div role="alert" className="text-sm text-destructive">{currentPreflight.error}{' '}
+                <button type="button" className="underline" onClick={() => { setPreflight(undefined); setPreflightRetry(value => value + 1); }}>Retry</button>
+              </div>}
+              {currentPreflight?.report && <p className="text-sm text-muted-foreground">
+                {currentPreflight.report.ready ? 'Configuration checks passed. Runtime checks still run before loading.' : 'Fix the blocking issues before creating this migration.'}
+              </p>}
+              <ul className="max-h-80 space-y-2 overflow-y-auto">
+                {currentPreflight?.report?.findings.map((issue, index) => <li key={`${issue.code}:${issue.table}:${index}`} className="rounded-md bg-muted p-3 text-sm">
+                  <strong className={issue.severity === 'error' ? 'text-destructive' : 'text-foreground'}>{issue.severity === 'error' ? 'Blocking' : 'Warning'} · {issue.message}</strong>
+                  {!!issue.fields.length && <p className="mt-1 break-words">Fields · {issue.fields.join(', ')}</p>}
+                  {issue.hint && <p className="mt-1 text-muted-foreground">{issue.hint}</p>}
+                </li>)}
+              </ul>
+              {currentPreflight?.report?.findings.length && selectedSet ? <Link to="/schema-mapping/$id" params={{ id: selectedSet.set_id }} search={{ project_id: projectId, review: true }} className="studio-utility">Review and fix column mapping</Link> : null}
+            </section>}
+            {error && (
+              <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 text-xs flex items-center gap-2">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-rose-600" />
+                <span>{error}</span>
+              </div>
+            )}
+
+            {/* Actions Bar */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2">
+              <button
+                type="button"
+                onClick={() =>
+                  navigate({
+                    to: '/migrations',
+                    search: { project_id: projectId },
+                  })
+                }
+                className="h-8 px-3.5 rounded-lg border border-border bg-background text-xs font-medium text-muted-foreground hover:bg-muted transition"
+              >
+                Cancel
+              </button>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={submitting || !currentPreflight?.report?.ready}
+                  onClick={() => handleSubmit(true)}
+                  className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-lg border border-border bg-background hover:bg-muted text-foreground text-xs font-medium transition shadow-xs disabled:opacity-40"
+                >
+                  {submitting ? (
+                    <LoaderCircle className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <FileEdit className="w-3 h-3 text-muted-foreground" />
+                  )}
+                  <span>Save Draft</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={submitting || !currentPreflight?.report?.ready}
+                  onClick={() => handleSubmit(false)}
+                  className="inline-flex items-center gap-1.5 h-8 px-4 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium transition shadow-xs disabled:opacity-40"
+                >
+                  {submitting ? (
+                    <LoaderCircle className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <Rocket className="w-3 h-3" />
+                  )}
+                  <span>Launch Migration</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

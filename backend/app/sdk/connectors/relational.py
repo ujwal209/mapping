@@ -128,6 +128,56 @@ class RelationalConnector(BaseConnector):
                 "capabilities": [],
             }
 
+    def schema_tables(self):
+        rows = self._connect().execute("""
+            SELECT m.name AS table_name, m.sql AS definition, c.*
+            FROM sqlite_master m JOIN pragma_table_xinfo(m.name) c
+            WHERE m.type = 'table' AND substr(m.name, 1, 7) != 'sqlite_' AND c.hidden != 1
+            ORDER BY m.name, c.cid
+        """).fetchall()
+        tables = {}
+        for row in rows:
+            table = tables.setdefault(row["table_name"], {
+                "name": row["table_name"], "columns": [], "definition": row["definition"],
+            })
+            table["columns"].append({
+                "name": row["name"], "datatype": row["type"], "is_pk": bool(row["pk"]),
+                "pk_position": row["pk"], "nullable": False if row["notnull"] else None,
+                "default": row["dflt_value"],
+                "generated": "VIRTUAL" if row["hidden"] == 2 else "STORED" if row["hidden"] == 3 else None,
+            })
+        return list(tables.values())
+
+    def schema_constraints(self):
+        conn = self._connect()
+        constraints = {}
+        for row in conn.execute("""
+            SELECT m.name AS table_name, f.*
+            FROM sqlite_master m JOIN pragma_foreign_key_list(m.name) f
+            WHERE m.type = 'table' AND substr(m.name, 1, 7) != 'sqlite_'
+            ORDER BY m.name, f.id, f.seq
+        """):
+            key = (row["table_name"], row["id"])
+            item = constraints.setdefault(key, {
+                "table_name": row["table_name"], "kind": "FOREIGN KEY",
+                "columns": [], "referenced_table": row["table"], "referenced_columns": [],
+                "on_update": row["on_update"], "on_delete": row["on_delete"],
+            })
+            item["columns"].append(row["from"])
+            item["referenced_columns"].append(row["to"])
+        for row in conn.execute("""
+            SELECT m.name AS table_name, i.name AS index_name, f.name AS column_name
+            FROM sqlite_master m JOIN pragma_index_list(m.name) i JOIN pragma_index_info(i.name) f
+            WHERE m.type = 'table' AND i.origin = 'u'
+            ORDER BY m.name, i.name, f.seqno
+        """):
+            key = (row["table_name"], row["index_name"])
+            item = constraints.setdefault(key, {
+                "table_name": row["table_name"], "name": row["index_name"], "kind": "UNIQUE", "columns": [],
+            })
+            item["columns"].append(row["column_name"])
+        return list(constraints.values())
+
     def list_tables(self) -> List[Dict[str, Any]]:
         conn = self._connect()
         cur = conn.execute(

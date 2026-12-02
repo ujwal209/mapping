@@ -457,6 +457,49 @@ class PostgresConnector(BaseConnector):
             )
             return [r["t"] for r in cur.fetchall()]
 
+    def schema_constraints(self):
+        with self._connect().cursor() as cur:
+            cur.execute("""
+                SELECT child.relname AS table_name, k.conname AS name,
+                       CASE k.contype WHEN 'p' THEN 'PRIMARY KEY' WHEN 'f' THEN 'FOREIGN KEY'
+                           WHEN 'u' THEN 'UNIQUE' WHEN 'c' THEN 'CHECK' WHEN 'x' THEN 'EXCLUSION'
+                           WHEN 'n' THEN 'NOT NULL' WHEN 't' THEN 'CONSTRAINT TRIGGER'
+                       END AS kind,
+                       ARRAY(SELECT a.attname::text FROM unnest(k.conkey) WITH ORDINALITY AS col(num, ord)
+                             JOIN pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = col.num
+                             ORDER BY col.ord) AS columns,
+                       parent.relname AS referenced_table, pn.nspname AS referenced_schema,
+                       ARRAY(SELECT a.attname::text FROM unnest(k.confkey) WITH ORDINALITY AS col(num, ord)
+                             JOIN pg_attribute a ON a.attrelid = k.confrelid AND a.attnum = col.num
+                             ORDER BY col.ord) AS referenced_columns,
+                       pg_get_constraintdef(k.oid) AS definition, k.convalidated AS validated,
+                       k.condeferrable AS deferrable, k.condeferred AS initially_deferred
+                FROM pg_constraint k
+                JOIN pg_class child ON child.oid = k.conrelid
+                JOIN pg_namespace cn ON cn.oid = child.relnamespace
+                LEFT JOIN pg_class parent ON parent.oid = k.confrelid
+                LEFT JOIN pg_namespace pn ON pn.oid = parent.relnamespace
+                WHERE cn.nspname = %s AND k.contype IN ('p', 'f', 'u', 'c', 'x', 'n', 't')
+                ORDER BY child.relname, k.conname
+            """, (self.schema,))
+            constraints = list(cur.fetchall())
+            cur.execute("""
+                SELECT t.relname AS table_name, idx.relname AS name, 'UNIQUE INDEX' AS kind,
+                       ARRAY(SELECT a.attname::text
+                             FROM unnest(i.indkey) WITH ORDINALITY AS col(num, ord)
+                             JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = col.num
+                             WHERE col.ord <= i.indnkeyatts ORDER BY col.ord) AS columns,
+                       pg_get_indexdef(i.indexrelid) AS definition, i.indisvalid AS validated
+                FROM pg_index i JOIN pg_class t ON t.oid = i.indrelid
+                JOIN pg_namespace n ON n.oid = t.relnamespace
+                JOIN pg_class idx ON idx.oid = i.indexrelid
+                WHERE n.nspname = %s AND i.indisunique
+                  AND NOT EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conrelid = t.oid
+                                  AND k.conindid = i.indexrelid AND k.contype IN ('p', 'u', 'x'))
+                ORDER BY t.relname, idx.relname
+            """, (self.schema,))
+            return constraints + list(cur.fetchall())
+
     def migration_foreign_keys(self):
         with self._connect().cursor() as cur:
             cur.execute("""
@@ -495,6 +538,16 @@ class PostgresConnector(BaseConnector):
                 if absent:
                     return absent
         return []
+
+    def has_matching_keys(self, table, fields, keys):
+        columns = pgsql.SQL(", ").join(map(pgsql.Identifier, fields))
+        row = pgsql.SQL("({})").format(pgsql.SQL(", ").join(pgsql.Placeholder() for _ in fields))
+        query = pgsql.SQL("SELECT 1 FROM {} WHERE ({}) IN ({}) LIMIT 1").format(
+            pgsql.Identifier(self.schema, table), columns, pgsql.SQL(", ").join(row for _ in keys),
+        )
+        with self._connect().cursor() as cur:
+            cur.execute(query, [value for key in keys for value in key])
+            return cur.fetchone() is not None
 
     def truncate_table(self, table: str) -> None:
         if table not in self._table_names():
@@ -605,6 +658,10 @@ class PostgresConnector(BaseConnector):
                     SELECT c.table_name,
                            c.column_name AS name,
                            c.data_type AS datatype,
+                           c.is_nullable = 'YES' AS nullable,
+                           c.column_default AS column_default,
+                           c.identity_generation AS identity_generation,
+                           c.generation_expression AS generation_expression,
                            CASE WHEN pk.column_name IS NOT NULL THEN TRUE ELSE FALSE END AS is_pk
                     FROM information_schema.columns c
                     LEFT JOIN (
@@ -631,6 +688,10 @@ class PostgresConnector(BaseConnector):
                         "name": c["name"],
                         "datatype": c["datatype"],
                         "is_pk": bool(c["is_pk"]),
+                        "nullable": c.get("nullable"),
+                        "default": c.get("column_default"),
+                        "identity": c.get("identity_generation"),
+                        "generated": c.get("generation_expression"),
                     })
         except Exception as e:
             logger.warning(f"[Postgres] Batch schema query failed, falling back: {e}")
@@ -643,11 +704,12 @@ class PostgresConnector(BaseConnector):
             if cols is None:
                 cols = self._schema_cache.get(name)
                 if cols is None:
-                    cols = [{"name": "id", "datatype": "unknown", "is_pk": True}]
+                    cols = []
             out.append({
                 "name": name,
                 "row_count": row_count,
                 "exact_count": row_count,
+                "database": self.schema,
                 "columns": cols,
             })
 

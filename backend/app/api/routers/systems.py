@@ -821,49 +821,106 @@ def list_tables_paginated(
     }
 
 
-@router.get(
-    "/systems/{system_id}/tables/{table_name}",
-    response_model=Dict[str, Any],
-    summary="Get schema for a single table",
-)
-def get_table_schema(
-    system_id: str,
-    table_name: str,
-    auth: AuthContext = Depends(get_auth_context),
-):
-    s = _browser_system(system_id, auth)
-
-    connector = _resolve_connector(auth.tenant_id, s)
+def _schema_metadata(connector):
     try:
-        tables = connector.list_tables()
-    except Exception as e:
+        read_catalog = getattr(connector, "schema_catalog", None)
+        if read_catalog:
+            tables, declared = read_catalog()
+        else:
+            read_tables = getattr(connector, "schema_tables", connector.list_tables)
+            read_constraints = getattr(connector, "schema_constraints", None)
+            tables = read_tables()
+            declared = read_constraints() if read_constraints else None
+    except Exception as exc:
         raise PlatformException(
-            code="LIST_TABLES_FAILED",
-            message=f"Connector list_tables failed: {e}",
+            code="SCHEMA_DISCOVERY_FAILED",
+            message="The connector could not read schema metadata. Check the connection and catalog permissions.",
             category=ErrorCategory.PLATFORM_RESOURCE,
             status_code=502,
-        )
+        ) from exc
 
-    match = next((t for t in tables if t.get("name") == table_name), None)
-    if not match:
-        raise PlatformException(
-            code="TABLE_NOT_FOUND",
-            message=f"Table '{table_name}' not found in connector",
-            category=ErrorCategory.NOT_FOUND,
-            status_code=404,
-        )
+    by_identity = {(t.get("database"), t.get("table_name", t["name"])): t["name"] for t in tables}
+    tables_by_name = {t["name"]: {**t, "constraints": []} for t in tables}
+    for item in declared or []:
+        schema, raw_name = item.get("table_schema"), item["table_name"]
+        name = by_identity.get((schema, raw_name), raw_name if schema is None else None)
+        if name not in tables_by_name:
+            continue
+        constraint = {key: value for key, value in item.items() if key not in (
+            "table_schema", "table_name", "column_name", "referenced_column",
+        )}
+        parent = item.get("referenced_table")
+        if parent:
+            parent_schema = item.get("referenced_schema")
+            constraint["referenced_table"] = by_identity.get(
+                (parent_schema, parent), f"{parent_schema}.{parent}" if parent_schema else parent,
+            )
+        tables_by_name[name]["constraints"].append(constraint)
 
-    columns = match.get("columns") or []
-    for c in columns:
-        v = c.get("is_pk")
-        c["is_pk"] = v is True or v == "true" or v == "True"
+    coverage = "catalog" if declared is not None else "unavailable"
+    if getattr(connector, "name", None) == "supabase" and declared is None:
+        coverage = "openapi"
+    if getattr(connector, "name", None) == "relational":
+        coverage = "sqlite"
 
+    for table in tables_by_name.values():
+        columns = table.get("columns") or []
+        constraints = table["constraints"]
+        if coverage in {"openapi", "sqlite"}:
+            primary = sorted((c for c in columns if c.get("is_pk") is True), key=lambda c: c.get("pk_position", 0))
+            if primary:
+                constraints.insert(0, {"kind": "PRIMARY KEY", "columns": [c["name"] for c in primary]})
+        for column in columns:
+            constraints.extend(column.get("references") or [])
+        # SQLite permits REFERENCES parent without an explicit column list.
+        for constraint in constraints:
+            refs = constraint.get("referenced_columns") or []
+            if refs and all(field is None for field in refs):
+                parent = tables_by_name.get(constraint["referenced_table"], {})
+                pk = sorted((c for c in parent.get("columns", []) if c.get("pk_position")), key=lambda c: c["pk_position"])
+                if len(pk) == len(refs):
+                    constraint["referenced_columns"] = [c["name"] for c in pk]
+    return tables_by_name, coverage
+
+
+@router.get("/systems/{system_id}/schema-graph", summary="Get table and foreign-key metadata for a connector")
+def get_schema_graph(system_id: str, auth: AuthContext = Depends(get_auth_context)):
+    system = _browser_system(system_id, auth)
+    tables, coverage = _schema_metadata(_resolve_connector(auth.tenant_id, system))
     return {
-        "system_id": system_id,
-        "name": table_name,
-        "row_count": int(match.get("row_count") or 0),
-        "column_count": len(columns),
-        "columns": columns,
+        "coverage": coverage,
+        "tables": [
+            {"name": t["name"], "column_count": len(t.get("columns") or [])}
+            for t in tables.values()
+        ],
+        "relationships": [
+            {**constraint, "table": t["name"]}
+            for t in tables.values()
+            for constraint in t["constraints"]
+            if constraint["kind"] == "FOREIGN KEY" and constraint.get("referenced_table")
+        ],
+    }
+
+
+@router.get("/systems/{system_id}/tables/{table_name}", summary="Get schema for a single table")
+def get_table_schema(system_id: str, table_name: str, auth: AuthContext = Depends(get_auth_context)):
+    system = _browser_system(system_id, auth)
+    tables, coverage = _schema_metadata(_resolve_connector(auth.tenant_id, system))
+    table = tables.get(table_name)
+    if not table:
+        raise PlatformException(
+            code="TABLE_NOT_FOUND", message=f"Table '{table_name}' not found in connector",
+            category=ErrorCategory.NOT_FOUND, status_code=404,
+        )
+    columns = [
+        {**c, "is_pk": c.get("is_pk") in (True, "true", "True")}
+        for c in table.get("columns") or []
+    ]
+    return {
+        "system_id": system_id, "name": table_name,
+        "row_count": int(table.get("row_count") or 0), "column_count": len(columns),
+        "columns": columns, "constraints": table["constraints"], "coverage": coverage,
+        "definition": table.get("definition"),
     }
 
 

@@ -556,7 +556,18 @@ class SupabaseConnector(BaseConnector):
                 pass
         return 0
 
-    def list_tables(self) -> List[Dict[str, Any]]:
+    def schema_catalog(self):
+        if self._pg_connector:
+            try:
+                constraints = self._pg_connector.schema_constraints()
+                return self._pg_connector.list_tables(), constraints
+            except Exception:
+                if self.use_postgres_wire:
+                    raise
+                logger.warning("[Supabase] PostgreSQL catalog unavailable; using OpenAPI schema metadata.")
+        return self.list_tables(metadata_only=True), None
+
+    def list_tables(self, *, metadata_only: bool = False) -> List[Dict[str, Any]]:
         """Lists tables and schema via Postgres wire or Supabase PostgREST OpenAPI schema."""
         if self.use_postgres_wire and self._pg_connector:
             return self._pg_connector.list_tables()
@@ -597,8 +608,8 @@ class SupabaseConnector(BaseConnector):
                                     "name": p_name,
                                     "datatype": p.get("type", "string"),
                                     "description": p.get("description", ""),
-                                    "is_pk": p_name == "id" or p_name.endswith("_id") or p_name.endswith("_pk"),
-                                    "nullable": not p.get("required", False),
+                                    "is_pk": "<pk/>" in (p.get("description") or ""),
+                                    "nullable": None,
                                 })
                         if t_cols:
                             path_cols_by_table[tbl_candidate] = t_cols
@@ -612,18 +623,26 @@ class SupabaseConnector(BaseConnector):
                         columns = []
                         for col_name, col_meta in props.items():
                             desc = str(col_meta.get("description", ""))
-                            is_pk = (
-                                col_name == "id"
-                                or "<pk/>" in desc
-                                or "Primary Key" in desc
-                                or (col_name in required and col_name.endswith("_id"))
-                            )
+                            references = []
+                            for marker in re.findall(r"<fk\b[^>]*?/>", desc, flags=re.IGNORECASE):
+                                attrs = dict((key, value) for key, _, value in re.findall(
+                                    r"(table|column)\s*=\s*(['\"])(.*?)\2", marker,
+                                ))
+                                if attrs.get("table") and attrs.get("column"):
+                                    references.append({
+                                        "kind": "FOREIGN KEY",
+                                        "columns": [col_name],
+                                        "referenced_table": attrs["table"],
+                                        "referenced_columns": [attrs["column"]],
+                                    })
                             columns.append({
                                 "name": col_name,
-                                "datatype": col_meta.get("type", "string"),
+                                "datatype": col_meta.get("type") or col_meta.get("format") or "string",
                                 "description": desc,
-                                "is_pk": is_pk,
-                                "nullable": col_name not in required,
+                                "is_pk": bool(re.search(r"<pk\s*/>", desc, flags=re.IGNORECASE)),
+                                "nullable": False if col_name in required else None,
+                                "default": col_meta.get("default"),
+                                "references": references,
                             })
 
                         # If properties were empty, fallback to path parameters
@@ -631,10 +650,10 @@ class SupabaseConnector(BaseConnector):
                             columns = path_cols_by_table[tbl_name]
 
                         # If still empty, check benchmark schemas
-                        if not columns and tbl_name in BENCHMARK_SCHEMAS:
+                        if not metadata_only and not columns and tbl_name in BENCHMARK_SCHEMAS:
                             columns = BENCHMARK_SCHEMAS[tbl_name]
 
-                        row_cnt = self._exact_count(tbl_name)
+                        row_cnt = 0 if metadata_only else self._exact_count(tbl_name)
                         table_names_seen.add(tbl_name)
                         out.append({
                             "name": tbl_name,
@@ -645,7 +664,7 @@ class SupabaseConnector(BaseConnector):
                     # 2. Add any tables exposed in paths that weren't in definitions
                     for tbl_name, p_cols in path_cols_by_table.items():
                         if tbl_name not in table_names_seen:
-                            row_cnt = self._exact_count(tbl_name)
+                            row_cnt = 0 if metadata_only else self._exact_count(tbl_name)
                             out.append({
                                 "name": tbl_name,
                                 "row_count": row_cnt,
@@ -655,6 +674,11 @@ class SupabaseConnector(BaseConnector):
 
                     if out:
                         return out
+
+                if metadata_only:
+                    if r.status_code != 200:
+                        raise RuntimeError("OpenAPI schema is unavailable for the configured Supabase API key.")
+                    return []
 
                 # Fallback probing when OpenAPI is restricted (e.g. anon key)
                 # Combine user hints, benchmark schemas, and standard domain tables
@@ -978,13 +1002,63 @@ class SupabaseConnector(BaseConnector):
         return rows
 
     def migration_foreign_keys(self):
-        if self.use_postgres_wire and self._pg_connector:
+        if self._pg_connector:
             self.schema = self._pg_connector.schema
-            return self._pg_connector.migration_foreign_keys()
+            try:
+                return self._pg_connector.migration_foreign_keys()
+            except Exception:
+                if self.use_postgres_wire:
+                    raise
+                logger.warning("[Supabase] PostgreSQL foreign-key checks unavailable; using REST dependency hints.")
         return []
+
+    def migration_dependency_hints(self):
+        if self.use_postgres_wire:
+            return [], True
+        try:
+            tables, constraints = self.schema_catalog()
+        except (httpx.HTTPError, RuntimeError, ValueError):
+            return [], False
+        if constraints is not None:
+            schema = self._pg_connector.schema
+            return [
+                (constraint["table_name"], constraint["referenced_table"])
+                for constraint in constraints
+                if constraint["kind"] == "FOREIGN KEY" and constraint["referenced_schema"] == schema
+            ], True
+        return [
+            (table["name"], key["referenced_table"])
+            for table in tables for column in table["columns"]
+            for key in column.get("references", [])
+        ], False
 
     def missing_parent_keys(self, relation, keys):
         return self._pg_connector.missing_parent_keys(relation, keys)
+
+    def has_matching_keys(self, table, fields, keys):
+        if self.use_postgres_wire:
+            return self._pg_connector.has_matching_keys(table, fields, keys)
+        if not all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", field) for field in fields):
+            raise ValueError("Use a PostgreSQL connection to check keys with quoted identifiers.")
+        clean_table, headers = self._clean_table_and_headers(table)
+        url = f"{self.rest_url}/{clean_table}"
+        with httpx.Client(timeout=5, follow_redirects=False) as client:
+            for start in range(0, len(keys), 20):
+                rows = keys[start:start + 20]
+                groups = []
+                for values in rows:
+                    filters = ",".join(
+                        f'{field}.eq."{str(value).replace(chr(92), chr(92) * 2).replace(chr(34), chr(92) + chr(34))}"'
+                        for field, value in zip(fields, values)
+                    )
+                    groups.append(f"and({filters})")
+                response = client.get(url, headers=headers, params={
+                    "select": fields[0], "or": f"({','.join(groups)})", "limit": 1,
+                })
+                response.raise_for_status()
+                if response.json():
+                    return True
+        return False
 
     def truncate_table(self, table: str) -> None:
         if not self.use_postgres_wire or not self._pg_connector:

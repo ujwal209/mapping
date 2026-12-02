@@ -41,12 +41,48 @@ export interface PaginatedTablesResponse {
   query: string
 }
 
+export type SchemaCoverage = 'catalog' | 'openapi' | 'sqlite' | 'unavailable'
+
+export interface SchemaConstraint {
+  name?: string | null
+  kind: string
+  columns: string[]
+  referenced_schema?: string | null
+  referenced_table?: string | null
+  referenced_columns?: (string | null)[]
+  definition?: string | null
+  validated?: boolean
+  deferrable?: boolean
+  initially_deferred?: boolean
+  on_update?: string | null
+  on_delete?: string | null
+}
+
+export interface SchemaColumn {
+  name: string
+  datatype: string
+  is_pk: boolean
+  nullable?: boolean | null
+  default?: unknown
+  identity?: string | null
+  generated?: string | null
+}
+
+export interface SchemaGraphResponse {
+  coverage: SchemaCoverage
+  tables: { name: string; column_count: number }[]
+  relationships: (SchemaConstraint & { table: string; referenced_table: string })[]
+}
+
 export interface TableSchemaResponse {
   system_id: string
   name: string
   row_count: number
   column_count: number
-  columns: { name: string; datatype: string; is_pk: boolean }[]
+  columns: SchemaColumn[]
+  constraints: SchemaConstraint[]
+  coverage: SchemaCoverage
+  definition?: string | null
 }
 
 export interface TablePreviewResponse {
@@ -174,16 +210,13 @@ export const systemsApi = {
     )
   },
 
+  getSchemaGraph(systemId: string, signal?: AbortSignal) {
+    return apiRequest<SchemaGraphResponse>(`/systems/${encodeURIComponent(systemId)}/schema-graph`, { signal })
+  },
+
   getTableSchema(systemId: string, tableName: string, signal?: AbortSignal) {
     return apiRequest<TableSchemaResponse>(
       `/systems/${systemId}/tables/${encodeURIComponent(tableName)}`, { signal: AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(25_000)]) }
-    )
-  },
-
-  truncateTable(systemId: string, tableName: string, confirmation: string) {
-    return apiRequest<{ status: 'TRUNCATED'; table_name: string }>(
-      `/systems/${encodeURIComponent(systemId)}/tables/${encodeURIComponent(tableName)}/truncate`,
-      { method: 'POST', body: JSON.stringify({ confirmation }) },
     )
   },
 

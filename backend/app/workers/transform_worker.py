@@ -27,6 +27,7 @@ class TransformWorker:
         source_system_name: str = "SourceSystem",
         target_system_name: str = "TargetSystem",
         manifest_constants: Optional[Dict[str, Any]] = None,
+        record_lineage: bool = True,
     ) -> Dict[str, Any]:
         """
         Executes deterministic rules over records, recording field-level lineage (TA-012)
@@ -69,6 +70,9 @@ class TransformWorker:
 
             transformed_records.append(target_record)
             failed_records += int(row_failed)
+
+            if not record_lineage:
+                continue
 
             # Helper to extract business ID from record (TA-012)
             def extract_id(rec: Dict[str, Any], fallback: str) -> str:

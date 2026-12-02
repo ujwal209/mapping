@@ -212,11 +212,11 @@ function MigrationDetailPage() {
     }
   };
 
-  const retryMigration = async (useTargetIdentities = false) => {
+  const retryMigration = async (useTargetIdentities = false, retryForeignKeys = false) => {
     if (useTargetIdentities && !window.confirm('Let Supabase assign the confirmed identity keys in this retry? Review any foreign-key mappings before you approve the write.')) return;
     setActingGate(true);
     try {
-      const attempt = await migrationsApi.retry(runId, useTargetIdentities);
+      const attempt = await migrationsApi.retry(runId, useTargetIdentities, retryForeignKeys);
       await navigate({ to: '/migrations/$id', params: { id: attempt.run_id }, search: { project_id: projectId } });
     } catch (error) {
       toast.error(error instanceof Error ? error.message : 'Could not retry the migration.');
@@ -642,6 +642,13 @@ function MigrationDetailPage() {
             )}
             {run.state === 'EXCEPTION_REVIEW' && <Link to="/migrations/$id" params={{ id: runId }}
               search={{ project_id: projectId, view: 'quality' }} className="studio-utility">Review quality checks</Link>}
+            {(run.state === 'EXCEPTION_REVIEW' || isFailed) && run.table_statuses.some(table =>
+              table.state === 'FAILED' && !table.rows_loaded && run.error_records?.some(error =>
+                error.target_table === table.target_table && error.error_message.includes('23503'),
+              )
+            ) && <button type="button" className="studio-utility" disabled={actingGate} onClick={() => void retryMigration(false, true)}>
+              {run.retry_run_id ? 'Open retry' : 'Review foreign-key retry'}
+            </button>}
           </div>
           <ol className="grid grid-cols-2 gap-2 sm:grid-cols-4 xl:grid-cols-8">
             {migrationPhases.map(([phase, label], index) => {

@@ -47,6 +47,7 @@ class TableLoadOverride(BaseModel):
     target_table: str
     load_mode: LoadMode = LoadMode.UPSERT
     primary_key_columns: Optional[List[str]] = None
+    additional_unique_columns: Optional[List[str]] = Field(default=None, max_length=16)
     control_total_columns: Optional[List[str]] = None
     masking_columns: Optional[List[str]] = None
 
@@ -54,6 +55,8 @@ class CreateRunRequest(BaseModel):
     project_id: str
     pair_mapping_set_id: str
     included_pair_ids: Optional[List[str]] = None
+    table_order: Optional[List[str]] = None
+    batch_size: Optional[int] = Field(default=None, ge=100, le=50_000)
     review_mode: ReviewMode = ReviewMode.STANDARD
     table_load_overrides: List[TableLoadOverride] = Field(default_factory=list)
     policy_waivers: List[str] = Field(default_factory=list)
@@ -73,6 +76,8 @@ def preview_migration_preflight(req: CreateRunRequest, auth: AuthContext = Depen
     if not mapping or mapping.project_id != req.project_id:
         raise HTTPException(status_code=404, detail="Column mapping not found in this project.")
     findings = []
+    load_order = []
+    destination_check = None
     if mapping.status != "APPROVED":
         findings.append({"severity": "error", "code": "MAPPING_NOT_APPROVED", "fields": [],
                          "message": "This column mapping is still a draft.", "hint": "Approve it in Schema Mapping first."})
@@ -82,6 +87,20 @@ def preview_migration_preflight(req: CreateRunRequest, auth: AuthContext = Depen
             req.included_pair_ids, findings=findings,
         )
         target = store.get_system(auth.tenant_id, mapping.target_system_id) if mapping.target_system_id else None
+        if not any(item["severity"] == "error" for item in findings):
+            manifest = MigrationManifest(
+                project_id=req.project_id, target_system_id=mapping.target_system_id or "",
+                table_load_configs=configs, table_order=req.table_order,
+            )
+            load_order = migration_service.preview_table_order(auth.tenant_id, manifest, mapping, target, findings)
+            try:
+                destination_check = migration_service.preview_destination_conflicts(auth.tenant_id, mapping, target, configs, findings)
+            except Exception:
+                findings.append({
+                    "severity": "warning", "code": "DESTINATION_KEY_CHECK_UNAVAILABLE", "fields": [],
+                    "message": "Destination key checks could not be completed.",
+                    "hint": "Check the source and destination connections, then retry preflight.",
+                })
         if target and str(target.connector_type).lower() == "supabase":
             for config in configs:
                 if config.generated_integer_keys:
@@ -93,8 +112,12 @@ def preview_migration_preflight(req: CreateRunRequest, auth: AuthContext = Depen
                     })
     except PlatformException as exc:
         findings.append({"severity": "error", "code": exc.code, "fields": exc.details.get("fields", []),
+                         "table": exc.details.get("table"),
                          "message": exc.message, "hint": exc.remediation_hint})
-    return {"ready": not any(item["severity"] == "error" for item in findings), "findings": findings}
+    return {
+        "ready": not any(item["severity"] == "error" for item in findings), "findings": findings,
+        "load_order": load_order, "destination_check": destination_check,
+    }
 
 
 class ApproveLoadRequest(BaseModel):
@@ -147,6 +170,8 @@ def create_migration_draft(
         review_mode=req.review_mode.value,
         table_load_overrides=overrides,
         included_pair_ids=req.included_pair_ids,
+        table_order=req.table_order,
+        batch_size=req.batch_size,
         policy_waivers=req.policy_waivers,
         actor=req.actor,
         name=req.name,
@@ -165,7 +190,7 @@ def create_migration(
     batch_size: Optional[int] = Query(
         default=None,
         ge=100,
-        le=100_000,
+        le=50_000,
         description=(
             "Rows per read/write batch. Overrides MIGRATION_BATCH_SIZE "
             "for this run only. Defaults to 5000."
@@ -199,7 +224,8 @@ def create_migration(
         review_mode=req.review_mode.value,
         table_load_overrides=overrides,
         included_pair_ids=req.included_pair_ids,
-        batch_size=batch_size,
+        table_order=req.table_order,
+        batch_size=batch_size if batch_size is not None else req.batch_size,
         policy_waivers=req.policy_waivers,
         actor=req.actor,
         name=req.name,
@@ -547,12 +573,13 @@ def explain_error(run_id: str, req: ExplainMigrationErrorRequest, auth: AuthCont
 
 class RetryMigrationRequest(BaseModel):
     use_target_identities: bool = False
+    retry_foreign_keys: bool = False
 
 
 @router.post("/migrations/{run_id}/retry", response_model=MigrationRun)
 def retry_migration(run_id: str, req: RetryMigrationRequest, auth: AuthContext = Depends(get_auth_context)):
     run = _require_run(run_id, auth)
-    return migration_service.retry_run(auth.tenant_id, run, auth.user_id, req.use_target_identities)
+    return migration_service.retry_run(auth.tenant_id, run, auth.user_id, req.use_target_identities, req.retry_foreign_keys)
 
 
 @router.delete(

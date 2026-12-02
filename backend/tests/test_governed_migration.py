@@ -233,6 +233,48 @@ def test_retry_identity_requires_review_and_reuses_attempt(monkeypatch):
     assert service.retry_run("tenant", run, "reviewer", use_target_identities=True) is attempt
 
 
+def test_foreign_key_retry_never_replays_successful_tables(monkeypatch):
+    from app.models.migration import MigrationErrorRecord, MigrationTableStatus
+
+    manifest = MigrationManifest(target_connector_type="supabase", table_order=["lfa1", "ekpo"], table_load_configs=[
+        TableLoadConfig(source_table=name, target_table=name, load_mode="APPEND") for name in ("lfa1", "ekpo")
+    ])
+    run = MigrationRun(
+        state="EXCEPTION_REVIEW", rows_loaded=2, rows_failed=2, manifest_id=manifest.manifest_id,
+        table_statuses=[
+            MigrationTableStatus(source_table="lfa1", target_table="lfa1", state="COMPLETED", rows_loaded=2),
+            MigrationTableStatus(source_table="ekpo", target_table="ekpo", state="FAILED", rows_failed=2),
+        ],
+        error_records=[MigrationErrorRecord(
+            target_table="ekpo", error_message='Supabase insert failed (409): {"code":"23503"}',
+        )],
+    )
+    service = migration.MigrationService()
+    runs = {run.run_id: run}
+    manifests = {manifest.manifest_id: manifest}
+    monkeypatch.setattr(migration.store, "get_migration_run", lambda _, key: runs.get(key))
+    monkeypatch.setattr(migration.store, "get_migration_manifest", lambda _, key: manifests.get(key))
+    monkeypatch.setattr(migration.store, "save_migration_manifest", lambda _, spec: manifests.update({spec.manifest_id: spec}))
+    monkeypatch.setattr(service, "_persist_run", lambda _, record: runs.update({record.run_id: record}))
+    monkeypatch.setattr(service, "start_draft_or_run", lambda _, key, actor: runs[key])
+
+    run.error_records.append(MigrationErrorRecord(target_table="ekpo", error_message="Network timeout"))
+    with pytest.raises(PlatformException, match="zero acknowledged writes"):
+        service.retry_run("tenant", run, "reviewer", retry_foreign_keys=True)
+    run.error_records.pop()
+    run.table_statuses[1].rows_loaded = 1
+    with pytest.raises(PlatformException, match="zero acknowledged writes"):
+        service.retry_run("tenant", run, "reviewer", retry_foreign_keys=True)
+    run.table_statuses[1].rows_loaded = 0
+
+    attempt = service.retry_run("tenant", run, "reviewer", retry_foreign_keys=True)
+    retry_manifest = manifests[attempt.manifest_id]
+    assert retry_manifest.review_mode == "STRICT"
+    assert retry_manifest.table_order == ["ekpo"]
+    assert [cfg.target_table for cfg in retry_manifest.table_load_configs] == ["ekpo"]
+    assert service.retry_run("tenant", run, "reviewer", retry_foreign_keys=True) is attempt
+
+
 def test_loading_worker_supports_pause_resume_and_stop(monkeypatch):
     manifest = MigrationManifest()
     run = MigrationRun(state="LOADING", phase="LOAD", load_started_at=1, manifest_id=manifest.manifest_id)
@@ -297,3 +339,72 @@ def test_migration_orders_known_and_observed_parents(monkeypatch):
     connector = SimpleNamespace(schema="public", missing_parent_keys=lambda relation, keys: keys)
     with pytest.raises(RuntimeError, match=r"public.lfa1 is missing keys for \(mandt, lifnr\)"):
         service._check_parent_keys(connector, "ekpo", [{"mandt": "100", "lifnr": "VEND-001"}], [relation])
+
+
+def test_migration_preflight_and_runner_share_custom_dependency_order(monkeypatch):
+    monkeypatch.setattr(migration.store, "list_migration_runs", lambda *_, **__: [])
+    service = migration.MigrationService()
+    connector = SimpleNamespace(migration_dependency_hints=lambda: (
+        [("items", "orders"), ("orders", "customers"), ("items", "products")], False
+    ))
+    monkeypatch.setattr(service, "_resolve_connector_for_system", lambda *_: connector)
+    manifest = MigrationManifest(target_system_id="target", table_load_configs=[
+        TableLoadConfig(source_table=table, target_table=table)
+        for table in ["items", "orders", "customers", "accounts"]
+    ])
+    findings = []
+    plan = service.preview_table_order("tenant", manifest, None, object(), findings)
+    assert [row["table"] for row in plan] == ["customers", "accounts", "orders", "items"]
+    assert plan[-1]["parents"] == ["orders"]
+    assert {finding["code"] for finding in findings} == {"PARTIAL_DEPENDENCY_COVERAGE", "PARENT_TABLE_OUTSIDE_RUN"}
+
+    manifest.table_order = ["accounts", "customers", "orders", "items"]
+    loaded = service._dependency_plan("tenant", manifest, None, connector)[0]
+    assert [row.target_table for row in loaded] == manifest.table_order
+
+    manifest.table_order = ["accounts", "orders", "items", "customers"]
+    with pytest.raises(PlatformException) as ex:
+        service.preview_table_order("tenant", manifest, None, object(), [])
+    assert ex.value.code == "UNSAFE_MIGRATION_ORDER"
+    assert ex.value.details == {"table": "orders", "parents": ["customers"]}
+
+    manifest.table_order = ["accounts", "accounts", "orders", "items"]
+    with pytest.raises(PlatformException) as ex:
+        service._dependency_plan("tenant", manifest, None, connector)
+    assert ex.value.code == "INVALID_MIGRATION_ORDER"
+
+
+def test_destination_conflict_preflight_uses_literal_defaults_and_known_unique_groups(monkeypatch):
+    from app.models.migration import MigrationErrorRecord
+
+    prior = MigrationRun(target_system_id="target", error_records=[MigrationErrorRecord(
+        target_table="mara", error_message='23505: Key (mandt, matnr)=(100, MAT-1000) already exists.',
+    )])
+    monkeypatch.setattr(migration.store, "list_migration_runs", lambda *_, **__: [prior])
+    source = SimpleNamespace(system_id="source", read_table=lambda _, limit: [{"matnr": "MAT-1000"}])
+    calls = []
+    target = SimpleNamespace(
+        system_id="target",
+        schema_catalog=lambda: ([{"name": "mara", "columns": [{"name": "mandt", "default": "100"}]}], None),
+        has_matching_keys=lambda *args: calls.append(args) or True,
+    )
+    monkeypatch.setattr(migration.store, "get_system", lambda *_: source)
+    monkeypatch.setattr(migration.store, "record_lineage", lambda **_: pytest.fail("Preflight must not record lineage"))
+    service = migration.MigrationService()
+    monkeypatch.setattr(service, "_resolve_connector_for_system", lambda _, conn: conn)
+    mapping = PairMappingSet(source_system_id="source", target_system_id="target", pairs=[
+        PairBlock(pair_id="pair-mara", source_table="source_table", target_table="mara", columns=[
+            ColumnRule(target_column="matnr", matched_source_column="matnr"),
+        ]),
+    ])
+    config = TableLoadConfig(
+        source_table="source_table", target_table="mara", load_mode="APPEND",
+        primary_key_columns=["id"], generated_integer_keys=["id"],
+    )
+    findings = []
+    report = service.preview_destination_conflicts("tenant", mapping, target, [config], findings)
+    assert report["checked_tables"] == 1
+    assert calls == [("mara", ("mandt", "matnr"), [("100", "MAT-1000")])]
+    assert findings[0]["code"] == "DESTINATION_APPEND_CONFLICT"
+    assert "MAT-1000" not in repr(findings)
+    assert not service._append_key_conflict(target, config, [{"mandt": None, "matnr": "MAT-1000"}], {("mandt", "matnr")}, {"mandt": "100"})

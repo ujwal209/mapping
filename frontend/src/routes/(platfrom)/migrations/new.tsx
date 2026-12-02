@@ -5,6 +5,8 @@ import { createFileRoute, Link, useNavigate } from '@tanstack/react-router';
 import {
   ArrowLeft,
   ArrowRight,
+  ArrowUp,
+  ArrowDown,
   Rocket,
   FileEdit,
   Layers,
@@ -33,6 +35,70 @@ interface SystemInfo {
   project_id?: string;
 }
 
+const ORDER_PAGE_SIZE = 25;
+
+function MigrationLoadOrder({ order, recommended, violations, onChange, reset }: {
+  order: string[];
+  recommended: MigrationPreflight['load_order'];
+  violations: Map<string, string[]>;
+  onChange: (order: string[]) => void;
+  reset: () => void;
+}) {
+  const [page, setPage] = useState(0);
+  const pageCount = Math.ceil(order.length / ORDER_PAGE_SIZE);
+  const currentPage = Math.min(page, pageCount - 1);
+  const start = currentPage * ORDER_PAGE_SIZE;
+  const parentsByTable = new Map(recommended.map(item => [item.table, item.parents]));
+  const move = (index: number, newIndex: number) => {
+    if (!Number.isInteger(newIndex) || newIndex < 0 || newIndex >= order.length || newIndex === index) return;
+    const next = [...order];
+    const [table] = next.splice(index, 1);
+    next.splice(newIndex, 0, table);
+    onChange(next);
+    setPage(Math.floor(newIndex / ORDER_PAGE_SIZE));
+  };
+
+  return <section className="studio-panel space-y-3 p-4" aria-label="Table load order">
+    <div className="flex flex-wrap items-start justify-between gap-2">
+      <div>
+        <h2 className="font-semibold">Table load order</h2>
+        <p className="mt-1 text-sm text-muted-foreground">The recommended order loads independent tables first, then tables that depend on them.</p>
+      </div>
+      <button type="button" className="studio-utility" onClick={() => { reset(); setPage(0); }}>Use recommended order</button>
+    </div>
+    {violations.size > 0 && <p role="alert" className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">
+      {violations.size} {violations.size === 1 ? 'table would' : 'tables would'} load before required parents. Move the parents earlier before starting the migration.
+    </p>}
+    <ol start={start + 1} className="divide-y divide-muted">
+      {order.slice(start, start + ORDER_PAGE_SIZE).map((table, offset) => {
+        const index = start + offset;
+        const late = violations.get(table);
+        const parents = parentsByTable.get(table) ?? [];
+        return <li key={table} className="flex items-center gap-3 py-2">
+          <input key={index} type="number" min={1} max={order.length} defaultValue={index + 1}
+            aria-label={`Load position for ${table}`}
+            className="w-16 shrink-0 rounded-md bg-muted px-2 py-1 text-sm tabular-nums"
+            onBlur={event => { const value = event.target.valueAsNumber; event.target.value = String(index + 1); move(index, value - 1); }}
+            onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); event.currentTarget.blur(); } }}
+          />
+          <div className="min-w-0 flex-1">
+            <p className="break-words text-sm font-medium">{table}</p>
+            {late ? <p className="break-words text-xs text-destructive">Load after {late.join(', ')} to prevent foreign-key errors.</p>
+              : <p className="break-words text-xs text-muted-foreground">{parents.length ? `Depends on ${parents.join(', ')}` : 'No dependencies in this run'}</p>}
+          </div>
+          <button type="button" aria-label={`Move ${table} earlier`} disabled={index === 0} onClick={() => move(index, index - 1)} className="p-1.5 hover:text-primary disabled:opacity-30"><ArrowUp size={15} /></button>
+          <button type="button" aria-label={`Move ${table} later`} disabled={index + 1 === order.length} onClick={() => move(index, index + 1)} className="p-1.5 hover:text-primary disabled:opacity-30"><ArrowDown size={15} /></button>
+        </li>;
+      })}
+    </ol>
+    {pageCount > 1 && <div className="flex items-center justify-end gap-3 text-xs">
+      <button type="button" aria-label="Previous order page" disabled={currentPage === 0} onClick={() => setPage(currentPage - 1)} className="p-1 disabled:opacity-30"><ArrowLeft size={15} /></button>
+      <span>{currentPage + 1} / {pageCount}</span>
+      <button type="button" aria-label="Next order page" disabled={currentPage + 1 === pageCount} onClick={() => setPage(currentPage + 1)} className="p-1 disabled:opacity-30"><ArrowRight size={15} /></button>
+    </div>}
+  </section>;
+}
+
 function NewMigrationPage() {
   const search = Route.useSearch();
   const navigate = useNavigate();
@@ -49,6 +115,10 @@ function NewMigrationPage() {
   const [batchSize, setBatchSize] = useState(1000);
   const [selectedTables, setSelectedTables] = useState<Record<string, boolean>>({});
   const [tableLoadModes, setTableLoadModes] = useState<Record<string, 'UPSERT' | 'APPEND' | 'REPLACE'>>({});
+  const [uniqueKeys, setUniqueKeys] = useState<Record<string, string[]>>({});
+  const [tableSearch, setTableSearch] = useState('');
+  const [selectedOnly, setSelectedOnly] = useState(false);
+  const [tablePage, setTablePage] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // Load Mapping Sets & Systems strictly scoped to current user & project
@@ -137,8 +207,8 @@ function NewMigrationPage() {
     return { project_id: projectId, pair_mapping_set_id: selectedSet.set_id, review_mode: reviewMode,
       included_pair_ids: pairs.map(pair => pair.pair_id),
       table_load_overrides: pairs.map(pair => ({ source_table: pair.source_table, target_table: pair.target_table,
-        load_mode: tableLoadModes[pair.pair_id] || 'UPSERT' })) };
-  }, [projectId, selectedSet, selectedTables, tableLoadModes, reviewMode]);
+        load_mode: tableLoadModes[pair.pair_id] || 'UPSERT', additional_unique_columns: uniqueKeys[pair.pair_id] })) };
+  }, [projectId, selectedSet, selectedTables, tableLoadModes, reviewMode, uniqueKeys]);
   const [preflightRetry, setPreflightRetry] = useState(0);
   useEffect(() => {
     if (!preflightPayload) return;
@@ -149,13 +219,40 @@ function NewMigrationPage() {
       }).catch(error => {
         if (!controller.signal.aborted) setPreflight({ payload: preflightPayload, error: error.message });
       });
-    }, 250);
+    }, 550);
     return () => { window.clearTimeout(timer); controller.abort(); };
   }, [preflightPayload, preflightRetry]);
   const currentPreflight = preflight?.payload === preflightPayload ? preflight : undefined;
+  const orderScope = JSON.stringify([projectId, selectedSetId, preflightPayload?.included_pair_ids]);
+  const [customOrder, setCustomOrder] = useState<{ scope: string; order: string[] }>();
+  const recommendedOrder = currentPreflight?.report?.load_order ?? [];
+  const override = customOrder?.scope === orderScope ? customOrder.order : undefined;
+  const loadOrder = override ?? recommendedOrder.map(item => item.table);
+  const positions = new Map(loadOrder.map((table, index) => [table, index]));
+  const violations = new Map<string, string[]>();
+  for (const item of recommendedOrder) {
+    const late = item.parents.filter(parent => positions.get(parent)! > positions.get(item.table)!);
+    if (late.length) violations.set(item.table, late);
+  }
+  const batchValid = Number.isInteger(batchSize) && batchSize >= 100 && batchSize <= 50_000;
+  const canCreate = currentPreflight?.report?.ready && violations.size === 0 && batchValid;
+  const matchingPairs = (selectedSet?.pairs ?? []).filter(pair => {
+    const text = tableSearch.trim().toLowerCase();
+    return (!selectedOnly || selectedTables[pair.pair_id]) &&
+      (pair.source_table.toLowerCase().includes(text) || pair.target_table.toLowerCase().includes(text));
+  });
+  const tablePageCount = Math.max(1, Math.ceil(matchingPairs.length / ORDER_PAGE_SIZE));
+  const visibleTablePage = Math.min(tablePage, tablePageCount - 1);
+  const updateMatchingSelection = (checked: boolean) => setSelectedTables(current => ({
+    ...current, ...Object.fromEntries(matchingPairs.map(pair => [pair.pair_id, checked])),
+  }));
 
   const handleSelectSet = (setId: string) => {
     setSelectedSetId(setId);
+    setTableSearch('');
+    setSelectedOnly(false);
+    setTablePage(0);
+    setUniqueKeys({});
     const chosen = mappingSets.find((s) => s.set_id === setId);
     if (chosen) {
       setName(chosen.name ? `${chosen.name} Migration` : 'Data Pipeline Migration');
@@ -205,11 +302,11 @@ function NewMigrationPage() {
       return;
     }
 
-    if (!preflightPayload || !currentPreflight?.report?.ready) return;
+    if (!preflightPayload || !canCreate) return;
 
     setSubmitting(true);
     setError(null);
-    const payload = { ...preflightPayload, name: name.trim(), description: description.trim(),
+    const payload = { ...preflightPayload, table_order: override, batch_size: batchSize, name: name.trim(), description: description.trim(),
       version_tag: versionTag.trim() || '1.0.0' };
 
     try {
@@ -365,7 +462,7 @@ function NewMigrationPage() {
                       3
                     </span>
                     <h2 className="text-sm font-semibold text-foreground">
-                      Table Matrix
+                      Table scope and load modes
                     </h2>
                   </div>
                   <span className="text-xs text-muted-foreground font-mono">
@@ -374,15 +471,28 @@ function NewMigrationPage() {
                   </span>
                 </div>
 
-                <div className="divide-y divide-border border border-border rounded-xl overflow-hidden">
-                  {selectedSet.pairs.map((p) => {
+                <p className="text-xs text-muted-foreground">Choose which tables to migrate. Append inserts new rows. Upsert merges rows using the destination match key. Replace requires destination recovery support.</p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <input aria-label="Filter migration tables" placeholder="Search source or destination"
+                    value={tableSearch} onChange={event => { setTableSearch(event.target.value); setTablePage(0); }}
+                    className="h-8 min-w-44 flex-1 rounded-md bg-muted px-3 text-xs" />
+                  <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                    <input type="checkbox" checked={selectedOnly} onChange={event => { setSelectedOnly(event.target.checked); setTablePage(0); }} />
+                    Selected only
+                  </label>
+                  <button type="button" className="studio-utility" disabled={!matchingPairs.length || selectedOnly} onClick={() => updateMatchingSelection(true)}>Select matching</button>
+                  <button type="button" className="studio-utility" disabled={!matchingPairs.length} onClick={() => updateMatchingSelection(false)}>Clear matching</button>
+                </div>
+                <div className="divide-y divide-border rounded-lg shadow-sm">
+                  {!matchingPairs.length && <p className="p-3 text-xs text-muted-foreground">No tables match these filters.</p>}
+                  {matchingPairs.slice(visibleTablePage * ORDER_PAGE_SIZE, (visibleTablePage + 1) * ORDER_PAGE_SIZE).map((p) => {
                     const included = !!selectedTables[p.pair_id];
                     const mode = tableLoadModes[p.pair_id] || 'UPSERT';
                     const requiresAppend = p.columns.some(column => column.transformation_rule === 'generate_key_integer');
 
                     return (
                       <div
-                        key={`${p.source_table}-${p.target_table}`}
+                        key={p.pair_id}
                         className={`p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition ${
                           included ? 'bg-background' : 'bg-muted opacity-60'
                         }`}
@@ -390,6 +500,7 @@ function NewMigrationPage() {
                         <div className="flex items-center gap-3 min-w-0">
                           <input
                             type="checkbox"
+                            aria-label={`Include ${p.target_table} in this migration`}
                             checked={included}
                             onChange={() => handleToggleTable(p.pair_id)}
                             className="h-4 w-4 rounded border-border text-foreground focus:ring-slate-900"
@@ -435,10 +546,30 @@ function NewMigrationPage() {
                             )}
                           </div>
                         )}
+                        {included && mode === 'APPEND' && <details className="w-full shrink-0 text-xs sm:w-44">
+                          <summary className="cursor-pointer font-medium text-muted-foreground">Additional unique key</summary>
+                          <label className="mt-2 block space-y-1">
+                            <span>Destination columns in one unique constraint</span>
+                            <input className="w-full rounded-md bg-muted px-2 py-1.5" placeholder="mandt, matnr"
+                              aria-label={`Additional unique key for ${p.target_table}`}
+                              defaultValue={uniqueKeys[p.pair_id]?.join(', ') ?? ''}
+                              onBlur={event => {
+                                const columns = [...new Set(event.target.value.split(',').map(value => value.trim()).filter(Boolean))];
+                                if (columns.join(',') !== (uniqueKeys[p.pair_id] ?? []).join(',')) {
+                                  setUniqueKeys(current => ({ ...current, [p.pair_id]: columns }));
+                                }
+                              }} />
+                          </label>
+                        </details>}
                       </div>
                     );
                   })}
                 </div>
+                {tablePageCount > 1 && <div className="flex items-center justify-end gap-3 text-xs">
+                  <button type="button" aria-label="Previous table page" disabled={!visibleTablePage} onClick={() => setTablePage(visibleTablePage - 1)} className="p-1 disabled:opacity-30"><ArrowLeft size={15} /></button>
+                  <span>{visibleTablePage + 1} / {tablePageCount}</span>
+                  <button type="button" aria-label="Next table page" disabled={visibleTablePage + 1 === tablePageCount} onClick={() => setTablePage(visibleTablePage + 1)} className="p-1 disabled:opacity-30"><ArrowRight size={15} /></button>
+                </div>}
               </div>
             )}
 
@@ -466,11 +597,13 @@ function NewMigrationPage() {
                 </div>
 
                 <div className="space-y-1">
-                  <label className="block text-xs font-medium text-foreground">
-                    Batch Size (Rows per slice)
+                  <label htmlFor="migration-batch-size" className="block text-xs font-medium text-foreground">
+                    Batch size (rows)
                   </label>
-                  <CustomSelect value={String(batchSize)} label="Batch size" onChange={(value) => setBatchSize(Number(value))}
-                    options={[{ value: '500', label: '500 rows' }, { value: '1000', label: '1,000 rows' }, { value: '2500', label: '2,500 rows' }]} />
+                  <input id="migration-batch-size" type="number" min={100} max={50_000} value={batchSize || ''}
+                    onChange={event => setBatchSize(Number(event.target.value))}
+                    className="h-8 w-full rounded-md bg-muted px-3 text-xs" />
+                  <p className={`text-xs ${batchValid ? 'text-muted-foreground' : 'text-destructive'}`}>Enter 100 to 50,000 rows per batch.</p>
                 </div>
               </div>
             </div>
@@ -483,17 +616,36 @@ function NewMigrationPage() {
                 <button type="button" className="underline" onClick={() => { setPreflight(undefined); setPreflightRetry(value => value + 1); }}>Retry</button>
               </div>}
               {currentPreflight?.report && <p className="text-sm text-muted-foreground">
-                {currentPreflight.report.ready ? 'Configuration checks passed. Runtime checks still run before loading.' : 'Fix the blocking issues before creating this migration.'}
+                {currentPreflight.report.ready ? 'No blocking issues were found in the checks below.' : 'Resolve the blocking issues below before creating this migration.'}
               </p>}
+              {currentPreflight?.report?.destination_check && (() => {
+                const check = currentPreflight.report.destination_check;
+                if (!check.append_tables) return <p className="text-xs text-muted-foreground">No tables use Append in this run.</p>;
+                return <p className="text-xs text-muted-foreground">
+                  Destination duplicate-key check covered {check.checked_tables} of {check.append_tables} Append tables, using up to {check.sample_limit} source rows per checked table. Unchecked rows and constraints may still conflict.
+                </p>;
+              })()}
               <ul className="max-h-80 space-y-2 overflow-y-auto">
                 {currentPreflight?.report?.findings.map((issue, index) => <li key={`${issue.code}:${issue.table}:${index}`} className="rounded-md bg-muted p-3 text-sm">
                   <strong className={issue.severity === 'error' ? 'text-destructive' : 'text-foreground'}>{issue.severity === 'error' ? 'Blocking' : 'Warning'} · {issue.message}</strong>
                   {!!issue.fields.length && <p className="mt-1 break-words">Fields · {issue.fields.join(', ')}</p>}
                   {issue.hint && <p className="mt-1 text-muted-foreground">{issue.hint}</p>}
+                  {issue.code === 'DESTINATION_APPEND_CONFLICT' && <button type="button" className="mt-2 text-xs font-semibold text-primary underline" onClick={() => {
+                    const pair = selectedSet?.pairs.find(pair => pair.target_table === issue.table && selectedTables[pair.pair_id]);
+                    if (pair) handleToggleTable(pair.pair_id);
+                  }}>Exclude {issue.table} from this run</button>}
                 </li>)}
               </ul>
               {currentPreflight?.report?.findings.length && selectedSet ? <Link to="/schema-mapping/$id" params={{ id: selectedSet.set_id }} search={{ project_id: projectId, review: true }} className="studio-utility">Review and fix column mapping</Link> : null}
             </section>}
+            {recommendedOrder.length > 0 && <MigrationLoadOrder
+              key={orderScope}
+              order={loadOrder}
+              recommended={recommendedOrder}
+              violations={violations}
+              onChange={order => setCustomOrder({ scope: orderScope, order })}
+              reset={() => setCustomOrder(undefined)}
+            />}
             {error && (
               <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 text-xs flex items-center gap-2">
                 <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-rose-600" />
@@ -519,7 +671,7 @@ function NewMigrationPage() {
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  disabled={submitting || !currentPreflight?.report?.ready}
+                  disabled={submitting || !canCreate}
                   onClick={() => handleSubmit(true)}
                   className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-lg border border-border bg-background hover:bg-muted text-foreground text-xs font-medium transition shadow-xs disabled:opacity-40"
                 >
@@ -533,7 +685,7 @@ function NewMigrationPage() {
 
                 <button
                   type="button"
-                  disabled={submitting || !currentPreflight?.report?.ready}
+                  disabled={submitting || !canCreate}
                   onClick={() => handleSubmit(false)}
                   className="inline-flex items-center gap-1.5 h-8 px-4 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium transition shadow-xs disabled:opacity-40"
                 >

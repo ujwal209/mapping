@@ -260,7 +260,7 @@ class MySQLConnector(BaseConnector):
 
                     cur.execute(
                         """
-                        SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, IS_NULLABLE, COLUMN_KEY
+                        SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE AS DATA_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_DEFAULT, EXTRA, GENERATION_EXPRESSION
                         FROM information_schema.COLUMNS
                         WHERE TABLE_SCHEMA = %s
                         ORDER BY TABLE_NAME, ORDINAL_POSITION
@@ -279,6 +279,9 @@ class MySQLConnector(BaseConnector):
                             "datatype": c["DATA_TYPE"],
                             "is_pk": c["COLUMN_KEY"] == "PRI",
                             "nullable": c["IS_NULLABLE"] == "YES",
+                            "default": c.get("COLUMN_DEFAULT"),
+                            "identity": "AUTO_INCREMENT" if "auto_increment" in (c.get("EXTRA") or "") else None,
+                            "generated": c.get("GENERATION_EXPRESSION"),
                         })
 
                     for tbl in tables:
@@ -286,6 +289,8 @@ class MySQLConnector(BaseConnector):
                         row_count = int(tbl.get("TABLE_ROWS") or 0)
                         out.append({
                             "name": tbl_name,
+                            "database": target_db,
+                            "table_name": tbl_name,
                             "row_count": row_count,
                             "columns": cols_by_table.get(tbl_name, []),
                         })
@@ -304,7 +309,7 @@ class MySQLConnector(BaseConnector):
 
                     cur.execute(
                         """
-                        SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, DATA_TYPE, IS_NULLABLE, COLUMN_KEY
+                        SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, COLUMN_TYPE AS DATA_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_DEFAULT, EXTRA, GENERATION_EXPRESSION
                         FROM information_schema.COLUMNS
                         WHERE TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')
                         ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION
@@ -322,6 +327,9 @@ class MySQLConnector(BaseConnector):
                             "datatype": c["DATA_TYPE"],
                             "is_pk": c["COLUMN_KEY"] == "PRI",
                             "nullable": c["IS_NULLABLE"] == "YES",
+                            "default": c.get("COLUMN_DEFAULT"),
+                            "identity": "AUTO_INCREMENT" if "auto_increment" in (c.get("EXTRA") or "") else None,
+                            "generated": c.get("GENERATION_EXPRESSION"),
                         })
 
                     for tbl in tables:
@@ -332,12 +340,60 @@ class MySQLConnector(BaseConnector):
                         out.append({
                             "name": display_name,
                             "database": schema_name,
+                            "table_name": tbl_name,
                             "row_count": row_count,
                             "columns": cols_by_table.get(f"{schema_name}.{tbl_name}", []),
                         })
         finally:
             conn.close()
         return out
+
+    def schema_constraints(self):
+        conn = self._connect()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT DATABASE() AS cur_db")
+                selected = (cur.fetchone() or {}).get("cur_db") or self.database
+                cur.execute("""
+                    SELECT tc.TABLE_SCHEMA AS table_schema, tc.TABLE_NAME AS table_name,
+                           tc.CONSTRAINT_NAME AS name, tc.CONSTRAINT_TYPE AS kind,
+                           ku.COLUMN_NAME AS column_name, ku.REFERENCED_TABLE_NAME AS referenced_table,
+                           ku.REFERENCED_TABLE_SCHEMA AS referenced_schema,
+                           ku.REFERENCED_COLUMN_NAME AS referenced_column,
+                           rc.UPDATE_RULE AS on_update, rc.DELETE_RULE AS on_delete
+                    FROM information_schema.TABLE_CONSTRAINTS tc
+                    LEFT JOIN information_schema.KEY_COLUMN_USAGE ku
+                      ON ku.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA
+                     AND ku.TABLE_SCHEMA = tc.TABLE_SCHEMA AND ku.TABLE_NAME = tc.TABLE_NAME
+                     AND ku.CONSTRAINT_NAME = tc.CONSTRAINT_NAME
+                    LEFT JOIN information_schema.REFERENTIAL_CONSTRAINTS rc
+                      ON tc.CONSTRAINT_TYPE = 'FOREIGN KEY' AND rc.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA
+                     AND rc.TABLE_NAME = tc.TABLE_NAME AND rc.CONSTRAINT_NAME = tc.CONSTRAINT_NAME
+                    WHERE (%s IS NULL OR tc.TABLE_SCHEMA = %s)
+                      AND tc.TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')
+                    ORDER BY tc.TABLE_SCHEMA, tc.TABLE_NAME, tc.CONSTRAINT_NAME, ku.ORDINAL_POSITION
+                """, (selected, selected))
+                constraints = {}
+                for row in cur.fetchall():
+                    key = (row["table_schema"], row["table_name"], row["kind"], row["name"])
+                    item = constraints.setdefault(key, {**row, "columns": [], "referenced_columns": []})
+                    if row["column_name"] is not None:
+                        item["columns"].append(row["column_name"])
+                    if row["referenced_column"] is not None:
+                        item["referenced_columns"].append(row["referenced_column"])
+                if any(item["kind"] == "CHECK" for item in constraints.values()):
+                    cur.execute("""
+                        SELECT CONSTRAINT_SCHEMA AS schema_name, CONSTRAINT_NAME AS name, CHECK_CLAUSE AS definition
+                        FROM information_schema.CHECK_CONSTRAINTS
+                        WHERE (%s IS NULL OR CONSTRAINT_SCHEMA = %s)
+                    """, (selected, selected))
+                    checks = {(r["schema_name"], r["name"]): r["definition"] for r in cur.fetchall()}
+                    for item in constraints.values():
+                        if item["kind"] == "CHECK":
+                            item["definition"] = checks.get((item["table_schema"], item["name"]))
+                return list(constraints.values())
+        finally:
+            conn.close()
 
     def truncate_table(self, table: str) -> None:
         conn = self._connect()

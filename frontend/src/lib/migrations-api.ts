@@ -145,6 +145,7 @@ export interface TableLoadOverride {
   target_table: string;
   load_mode: 'UPSERT' | 'APPEND' | 'REPLACE';
   primary_key_columns?: string[];
+  additional_unique_columns?: string[];
   masking_columns?: string[];
 }
 
@@ -154,6 +155,8 @@ export interface CreateRunPayload {
   review_mode?: 'STANDARD' | 'STRICT' | 'REHEARSAL';
   table_load_overrides?: TableLoadOverride[];
   included_pair_ids?: string[];
+  table_order?: string[];
+  batch_size?: number;
   policy_waivers?: string[];
   actor?: string;
   name?: string;
@@ -163,6 +166,8 @@ export interface CreateRunPayload {
 
 export interface MigrationPreflight {
   ready: boolean;
+  load_order: { table: string; parents: string[] }[];
+  destination_check?: { checked_tables: number; append_tables: number; sample_limit: number } | null;
   findings: { severity: 'error' | 'warning'; code: string; table?: string; fields: string[]; message: string; hint?: string | null }[];
 }
 
@@ -291,10 +296,10 @@ export const migrationsApi = {
     });
   },
 
-  retry(runId: string, useTargetIdentities = false): Promise<MigrationRun> {
+  retry(runId: string, useTargetIdentities = false, retryForeignKeys = false): Promise<MigrationRun> {
     return request<MigrationRun>(`/migrations/${encodeURIComponent(runId)}/retry`, {
       method: 'POST',
-      body: JSON.stringify({ use_target_identities: useTargetIdentities }),
+      body: JSON.stringify({ use_target_identities: useTargetIdentities, retry_foreign_keys: retryForeignKeys }),
     });
   },
 

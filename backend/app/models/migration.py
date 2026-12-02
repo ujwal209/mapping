@@ -52,6 +52,7 @@ class TableLoadConfig(BaseModel):
     depends_on: List[str] = Field(default_factory=list)
     generated_integer_keys: List[str] = Field(default_factory=list)
     primary_key_columns: List[str] = Field(default_factory=list)
+    additional_unique_columns: List[str] = Field(default_factory=list)
     control_total_columns: List[str] = Field(default_factory=list)
     numeric_columns: List[str] = Field(default_factory=list)
     requires_masking: bool = False
@@ -232,6 +233,7 @@ class MigrationManifest(BaseModel):
 
     # Execution plan
     table_load_configs: List[TableLoadConfig] = Field(default_factory=list)
+    table_order: Optional[List[str]] = None
     review_mode: ReviewMode = ReviewMode.STANDARD
     quality_policy_version: str = "1.0.0"
     policy_waivers: List[str] = Field(default_factory=list)

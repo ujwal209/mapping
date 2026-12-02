@@ -1,3 +1,4 @@
+import { ConnectorSchemaGraph, schemaCoverageNote } from '@/components/ConnectorSchemaGraph'
 import { WorkspaceLoading } from '@/components/WorkspaceLoading'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { createFileRoute, Link, useNavigate } from '@tanstack/react-router'
@@ -23,13 +24,15 @@ import {
   X,
   Database,
   Hash,
+  GitBranch,
+  Ellipsis,
+  Activity,
 } from 'lucide-react'
-import { toast } from 'sonner'
 import { ConnectorTechLogo } from '../../../../components/ConnectorTechLogo'
 import { ConfirmDeleteModal } from '../../../../components/ConfirmDeleteModal'
 import { CustomSelect } from '../../../../components/CustomSelect'
 import { ApiError } from '../../../../lib/authApi'
-import { systemsApi, type SystemItem } from '../../../../lib/api/systemsApi'
+import { systemsApi, type SystemItem, type TableSchemaResponse } from '../../../../lib/api/systemsApi'
 
 export const Route = createFileRoute('/(platfrom)/connectors/$systemId/')({
   component: ConnectorInspectorPage,
@@ -42,7 +45,6 @@ const TABLE_PAGE_SIZES = [
   { value: '250', label: '250 / pg' },
 ]
 
-const TRUNCATABLE_ADAPTERS = new Set(['postgres', 'postgresql', 'pg', 'timescale', 'timescaledb', 'postgis', 'mysql', 'mariadb', 'supabase', 'supabase_db'])
 
 const ROW_PAGE_SIZES = [
   { value: '25', label: '25 rows' },
@@ -73,10 +75,6 @@ function ConnectorInspectorPage() {
   const [showDeleteModal, setShowDeleteModal] = useState(false)
   const [deleting, setDeleting] = useState(false)
 
-  const [truncateTarget, setTruncateTarget] = useState('')
-  const [truncateConfirmation, setTruncateConfirmation] = useState('')
-  const [truncating, setTruncating] = useState(false)
-  const [truncateError, setTruncateError] = useState('')
 
   // Server-side paginated tables state
   const [tableQuery, setTableQuery] = useState('')
@@ -99,9 +97,10 @@ function ConnectorInspectorPage() {
   const [activeTab, setActiveTab] = useState<'records' | 'schema'>('records')
 
   // Schema & paginated records state
-  const [columns, setColumns] = useState<
-    { name: string; datatype: string; is_pk: boolean }[]
-  >([])
+  const [schema, setSchema] = useState<TableSchemaResponse | null>(null)
+  const [graphOpen, setGraphOpen] = useState(false)
+  const [graphVisitedFor, setGraphVisitedFor] = useState('')
+  const columns = schema?.columns ?? []
   const [rows, setRows] = useState<Record<string, unknown>[]>([])
   const [rowOffset, setRowOffset] = useState(0)
   const [rowLimit, setRowLimit] = useState(50)
@@ -140,9 +139,10 @@ function ConnectorInspectorPage() {
     let cancelled = false
     setLoadingSystem(true)
     setSelectedTable('')
+    setGraphOpen(false)
     setRowOffset(0)
     setRows([])
-    setColumns([])
+    setSchema(null)
     setSystemError(null)
     systemsApi
       .get(systemId)
@@ -189,15 +189,16 @@ function ConnectorInspectorPage() {
   }, [systemId, debouncedTableQuery, tableOffset, tableLimit])
 
   useEffect(() => {
+    if (graphOpen) return
     const request = new AbortController()
     void fetchTables(request.signal)
     return () => request.abort()
-  }, [fetchTables])
+  }, [fetchTables, graphOpen])
 
   const schemaCache = useRef(new Map<string, Awaited<ReturnType<typeof systemsApi.getTableSchema>>>())
   const pageCursors = useRef(new Map<string, string>())
   const fetchTableDetails = useCallback(async (signal?: AbortSignal) => {
-    if (!selectedTable) return
+    if (!selectedTable || graphOpen) return
     const key = JSON.stringify([systemId, selectedTable])
     setLoadingData(true)
     setDataError(null)
@@ -207,7 +208,7 @@ function ConnectorInspectorPage() {
         const schema = schemaCache.current.get(key) ?? await systemsApi.getTableSchema(systemId, selectedTable, signal)
         if (signal?.aborted) return
         schemaCache.current.set(key, schema)
-        setColumns(schema.columns || [])
+        setSchema(schema)
       } else {
         const cursorKey = (offset: number) => JSON.stringify([systemId, selectedTable, rowLimit, offset])
         const page = await systemsApi.previewTableRows(systemId, selectedTable, rowOffset, rowLimit, signal, pageCursors.current.get(cursorKey(rowOffset)))
@@ -229,7 +230,7 @@ function ConnectorInspectorPage() {
     } finally {
       if (!signal?.aborted) setLoadingData(false)
     }
-  }, [systemId, selectedTable, rowOffset, rowLimit, activeTab])
+  }, [systemId, selectedTable, rowOffset, rowLimit, activeTab, graphOpen])
 
   const [revision, setRevision] = useState(0)
   useEffect(() => {
@@ -252,38 +253,10 @@ function ConnectorInspectorPage() {
     }
   }
 
-  const confirmTruncate = async () => {
-    if (!truncateTarget || truncateTarget !== truncateConfirmation || truncating) return
-    setTruncating(true)
-    setTruncateError('')
-    try {
-      await systemsApi.truncateTable(systemId, truncateTarget, truncateConfirmation)
-      const cacheKey = JSON.stringify([systemId, truncateTarget])
-      schemaCache.current.delete(cacheKey)
-      pageCursors.current.clear()
-      setTables(current => current.map(table => table.name === truncateTarget ? { ...table, row_count: 0 } : table))
-      if (selectedTableRef.current === truncateTarget) {
-        setRows([])
-        setInspectedRow(null)
-        setRowOffset(0)
-        setRowPageInput('1')
-        setRowTotal(0)
-        setHasMoreRows(false)
-        setRevision(value => value + 1)
-      }
-      toast.success(`Emptied ${truncateTarget}.`)
-      setTruncateTarget('')
-    } catch (error) {
-      setTruncateError(error instanceof Error ? error.message : 'Could not truncate the table.')
-    } finally {
-      setTruncating(false)
-    }
-  }
-
   const handleSelectTable = (tableName: string) => {
     if (tableName === selectedTable) return
     setRows([])
-    setColumns([])
+    setSchema(null)
     setSelectedTable(tableName)
     setRowOffset(0)
     setColumnFilter('')
@@ -384,104 +357,94 @@ function ConnectorInspectorPage() {
       )
     : columns
 
+  const constraintsByColumn = new Map<string, Set<string>>()
+  for (const constraint of schema?.constraints ?? []) {
+    if (constraint.kind === 'PRIMARY KEY' || constraint.kind === 'NOT NULL') continue
+    for (const name of constraint.columns) {
+      const kinds = constraintsByColumn.get(name) ?? new Set<string>()
+      kinds.add(constraint.kind)
+      constraintsByColumn.set(name, kinds)
+    }
+  }
+
   return (
     <div className="studio-connector-browser">
-      {/* Ultra-Compact Single-Row Metadata & Action Strip */}
-      <div className="studio-connector-toolbar flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2.5 min-w-0">
-          <Link
-            to="/connectors"
-            title="Back to Connectors"
-            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-border bg-background text-muted-foreground transition-colors hover:border-primary hover:text-primary"
-          >
-            <ArrowLeft className="h-3.5 w-3.5" />
-          </Link>
+      <header className="studio-connector-toolbar">
+        <div className="flex flex-wrap items-center justify-between gap-x-5 gap-y-3">
+          <div className="flex min-w-0 items-center gap-3">
+            <Link to="/connectors" title="Back to connectors" aria-label="Back to connectors" className="grid h-9 w-9 shrink-0 place-items-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground">
+              <ArrowLeft size={17} />
+            </Link>
+            <span className="grid h-11 w-11 shrink-0 place-items-center rounded-xl bg-card shadow-sm ring-1 ring-foreground/5">
+              <ConnectorTechLogo connectorType={system.connector_type} size="sm" />
+            </span>
+            <div className="min-w-0">
+              <h1 className="truncate font-semibold leading-tight tracking-tight" title={system.name}>{system.name}</h1>
+              <p className="mt-0.5 truncate text-xs text-muted-foreground">
+                {system.connector_type} · {system.kind.toLowerCase()} · {system.environment}
+              </p>
+            </div>
+          </div>
 
-          <ConnectorTechLogo connectorType={system.connector_type} size="sm" />
-
-          <h1 className="truncate text-[15px] font-semibold tracking-[-0.015em] text-foreground">
-            {system.name}
-          </h1>
-
-          <span
-            className={`inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
-              system.kind === 'TARGET'
-                ? 'border-primary/25 bg-primary/[0.06] text-primary'
-                : 'border-emerald-200 bg-emerald-50 text-emerald-700'
-            }`}
-          >
-            {system.kind}
-          </span>
-
-          <span className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10.5px] uppercase text-muted-foreground">
-            {system.connector_type}
-          </span>
-
-          <span className="hidden sm:inline text-input">|</span>
-
-          <span className="inline-flex items-center gap-1.5 text-[11.5px] text-muted-foreground">
-            <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-            {system.environment}
-          </span>
-
-          <button
-            type="button"
-            onClick={handleCopySystemId}
-            title="Copy Connector ID"
-            className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground"
-          >
-            {system.system_id}
-            {copiedId ? (
-              <Check className="h-3 w-3 text-emerald-600" />
-            ) : (
-              <Copy className="h-3 w-3" />
-            )}
-          </button>
-
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <div role="group" aria-label="Connector view" className="flex items-center gap-1 rounded-lg bg-muted/80 p-1">
+              <button type="button" aria-pressed={!graphOpen} onClick={() => setGraphOpen(false)} className={`flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium ${!graphOpen ? 'bg-card text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'}`}>
+                <Table2 size={14} /> Tables
+              </button>
+              <button type="button" aria-pressed={graphOpen} onClick={() => { setGraphVisitedFor(systemId); setGraphOpen(true) }} className={`flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium ${graphOpen ? 'bg-card text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'}`}>
+                <GitBranch size={14} /> Schema graph
+              </button>
+            </div>
+            <button type="button" title="Check connection" disabled={checking} onClick={ping} className="inline-flex h-9 items-center gap-2 rounded-lg px-2.5 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground">
+              {checking ? <Loader2 size={15} className="animate-spin" /> : <Activity size={15} />}
+              {checking ? 'Checking…' : 'Check connection'}
+            </button>
+            <details className="studio-connector-actions relative">
+              <summary aria-label="Connector actions" title="Connector actions" className="grid h-9 w-9 cursor-pointer list-none place-items-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground [&::-webkit-details-marker]:hidden">
+                <Ellipsis size={19} />
+              </summary>
+              <div className="absolute right-0 top-full z-20 mt-1 w-48 space-y-0.5 rounded-lg bg-card p-1.5 text-xs shadow-lg ring-1 ring-foreground/10">
+                <button type="button" className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left hover:bg-muted" onClick={event => {
+                  event.currentTarget.closest('details')?.removeAttribute('open')
+                  schemaCache.current.clear()
+                  pageCursors.current.clear()
+                  if (!graphOpen) void fetchTables()
+                  setRevision(value => value + 1)
+                }}><RefreshCw size={14} /> Refresh metadata</button>
+                <Link to="/connectors/$systemId/edit" params={{ systemId: system.system_id }} className="flex items-center gap-2 rounded-md px-2.5 py-2 hover:bg-muted">
+                  <Pencil size={14} /> Configure connector
+                </Link>
+                <button type="button" onClick={handleCopySystemId} className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left hover:bg-muted">
+                  {copiedId ? <Check size={14} /> : <Copy size={14} />}
+                  {copiedId ? 'Copied connector ID' : 'Copy connector ID'}
+                </button>
+                <button type="button" className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-destructive hover:bg-destructive/10" onClick={event => {
+                  event.currentTarget.closest('details')?.removeAttribute('open')
+                  setShowDeleteModal(true)
+                }}><Trash2 size={14} /> Delete connector</button>
+              </div>
+            </details>
+          </div>
         </div>
-
-        <div className="flex flex-wrap items-center gap-1.5">
-          <button type="button" onClick={ping} disabled={checking} className="studio-utility">{checking && <Loader2 size={13} className="animate-spin" />} {checking ? 'Pinging…' : 'Ping database'}</button>
-          <button
-            type="button"
-            onClick={() => {
-              schemaCache.current.clear()
-              pageCursors.current.clear()
-              void fetchTables()
-              setRevision((value) => value + 1)
-            }}
-            className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border border-border bg-background px-2.5 text-[12px] font-medium text-foreground transition-colors hover:bg-muted"
-          >
-            <RefreshCw
-              className={`h-3 w-3 ${
-                loadingTables || loadingData ? 'animate-spin text-primary' : ''
-              }`}
-            />
-            Sync
-          </button>
-
-          <Link
-            to="/connectors/$systemId/edit"
-            params={{ systemId: system.system_id }}
-            className="inline-flex h-7 items-center gap-1.5 rounded-md border border-border bg-background px-2.5 text-[12px] font-medium text-foreground transition-colors hover:border-primary hover:text-primary"
-          >
-            <Pencil className="h-3 w-3" />
-            Configure
-          </Link>
-
-          <button
-            type="button"
-            onClick={() => setShowDeleteModal(true)}
-            className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border border-border bg-background px-2.5 text-[12px] font-medium text-rose-600 transition-colors hover:border-rose-200 hover:bg-rose-50"
-          >
-            <Trash2 className="h-3 w-3" />
-            Delete
-          </button>
-        </div>
-      </div>
+      </header>
 
       {/* Main Split Inspector Workspace */}
       {health && <p role="status" className={`px-3 py-2 text-sm ${health.ok ? 'text-muted-foreground' : 'text-destructive'}`}>{health.message}</p>}
+      {graphVisitedFor === systemId && (
+        <div className={graphOpen ? 'flex min-h-0 flex-1' : 'hidden'}>
+          <ConnectorSchemaGraph
+            key={systemId}
+            systemId={systemId}
+            revision={revision}
+            openTable={table => {
+              handleSelectTable(table)
+              setActiveTab('schema')
+              setGraphOpen(false)
+            }}
+          />
+        </div>
+      )}
+      {!graphOpen && (
       <div className="studio-connector-grid">
         {/* LEFT PANE: Server-Paginated Table Catalog */}
         <aside className="studio-connector-catalog">
@@ -716,12 +679,6 @@ function ConnectorInspectorPage() {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
-                  {TRUNCATABLE_ADAPTERS.has(system.adapter_type.toLowerCase()) && (
-                    <button type="button" className="studio-utility inline-flex items-center gap-2 text-destructive"
-                      onClick={() => { setTruncateTarget(selectedTable); setTruncateConfirmation(''); setTruncateError('') }}>
-                      <Trash2 size={14} /> Truncate table
-                    </button>
-                  )}
                   <div className="relative w-44">
                     <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
                     <input
@@ -777,6 +734,9 @@ function ConnectorInspectorPage() {
                 </div>
               ) : activeTab === 'schema' ? (
                 <div className="studio-connector-table-scroll">
+                  {schema && schemaCoverageNote[schema.coverage] && (
+                    <p className="px-4 py-3 text-xs text-muted-foreground">{schemaCoverageNote[schema.coverage]}</p>
+                  )}
                   <table className="w-full border-collapse text-left text-[12.5px]">
                     <thead className="sticky top-0 z-10 bg-muted shadow-[0_1px_0_#E2E8F0]">
                       <tr className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
@@ -802,19 +762,51 @@ function ConnectorInspectorPage() {
                             {col.datatype && col.datatype.toLowerCase() !== 'unknown' ? col.datatype : '—'}
                           </td>
                           <td className="px-4 py-2">
-                            {col.is_pk ? (
-                              <span className="inline-flex items-center gap-1 rounded border border-amber-200 bg-amber-50/90 px-2 py-0.5 font-mono text-[10.5px] font-semibold text-amber-700">
-                                <KeyRound className="h-3 w-3" />
-                                PK
-                              </span>
-                            ) : (
-                              <span className="text-[12px] text-input">—</span>
-                            )}
+                            <div className="flex flex-wrap gap-1.5 text-[11px]">
+                              {col.is_pk && <span className="rounded bg-primary/10 px-1.5 py-0.5 font-medium text-primary">PK</span>}
+                              {Array.from(constraintsByColumn.get(col.name) ?? []).map(kind => (
+                                <span key={kind} className="rounded bg-muted px-1.5 py-0.5 font-medium">{kind === 'FOREIGN KEY' ? 'FK' : kind}</span>
+                              ))}
+                              {col.nullable === false && <span className="rounded bg-muted px-1.5 py-0.5">NOT NULL</span>}
+                              {col.default != null && <span title={String(col.default)} className="rounded bg-muted px-1.5 py-0.5">DEFAULT</span>}
+                              {col.identity && <span className="rounded bg-muted px-1.5 py-0.5">{col.identity}</span>}
+                              {col.generated && <span title={col.generated} className="rounded bg-muted px-1.5 py-0.5">GENERATED</span>}
+                            </div>
                           </td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
+                  <div className="space-y-3 p-4">
+                    <h3 className="text-sm font-semibold">Table constraints</h3>
+                    {schema?.constraints?.length ? (
+                      <ul className="divide-y divide-muted text-xs">
+                        {schema.constraints.map((constraint, index) => (
+                          <li key={`${constraint.kind}-${constraint.name ?? index}`} className="space-y-1 py-2.5">
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                              <span className="font-semibold text-primary">{constraint.kind}</span>
+                              {constraint.name && <span className="font-mono">{constraint.name}</span>}
+                              {constraint.columns.length > 0 && <span className="text-muted-foreground">({constraint.columns.join(', ')})</span>}
+                              {constraint.referenced_table && (
+                                <span className="font-mono"> → {constraint.referenced_table} ({constraint.referenced_columns?.map(column => column ?? 'referenced key').join(', ')})</span>
+                              )}
+                            </div>
+                            {constraint.definition && <code className="break-all text-muted-foreground">{constraint.definition}</code>}
+                            <div className="flex flex-wrap gap-x-3 text-muted-foreground">
+                              {constraint.on_update && <span>ON UPDATE {constraint.on_update}</span>}
+                              {constraint.on_delete && <span>ON DELETE {constraint.on_delete}</span>}
+                              {constraint.validated === false && <span>Unvalidated</span>}
+                              {constraint.deferrable && <span>{constraint.initially_deferred ? 'Initially deferred' : 'Deferrable'}</span>}
+                            </div>
+                          </li>
+                        ))}
+                      </ul>
+                    ) : <p className="text-xs text-muted-foreground">No declared table constraints were discovered.</p>}
+                    {schema?.definition && <details className="text-xs">
+                      <summary className="cursor-pointer font-medium">Table definition</summary>
+                      <pre className="mt-2 overflow-auto rounded-md bg-muted p-3">{schema.definition}</pre>
+                    </details>}
+                  </div>
                 </div>
               ) : (
                 <>
@@ -1010,6 +1002,8 @@ function ConnectorInspectorPage() {
         </section>
       </div>
 
+      )}
+
       {/* JSON Document Inspector Modal */}
       {inspectedRow && (
         <div
@@ -1060,19 +1054,6 @@ function ConnectorInspectorPage() {
           </div>
         </div>
       )}
-
-      <ConfirmDeleteModal
-        open={!!truncateTarget}
-        title={`Truncate “${truncateTarget}”?`}
-        description={`This permanently removes every row from ${truncateTarget} on ${system.name}. The table and its columns stay in place.${['mysql', 'mariadb'].includes(system.adapter_type.toLowerCase()) ? ' MySQL resets the table’s auto-increment counter.' : ''}`}
-        confirmLabel="Truncate table"
-        loadingLabel="Truncating…"
-        loading={truncating}
-        confirmation={{ expected: truncateTarget, value: truncateConfirmation, onChange: setTruncateConfirmation }}
-        error={truncateError}
-        onConfirm={() => void confirmTruncate()}
-        onClose={() => setTruncateTarget('')}
-      />
 
       {/* Custom Delete Confirmation Popup */}
       <ConfirmDeleteModal

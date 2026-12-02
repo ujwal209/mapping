@@ -53,7 +53,7 @@ from app.sdk.connectors.memory_connector import MemoryConnector
 from app.services.event_bus import event_bus
 from app.services.audit_service import audit_service
 from app.core.logging import correlation_id_ctx
-from app.services.migration_dependencies import observed_references, ordered_tables
+from app.services.migration_dependencies import foreign_key_reference, observed_references, observed_unique_columns, ordered_tables
 from app.services.pair_mapping_service import pair_mapping_service
 from app.workers.load_worker import load_worker
 from app.workers.reconcile_worker import reconcile_worker
@@ -96,6 +96,11 @@ def _identity_write_context(config: TableLoadConfig, pair: Any = None) -> dict:
 
 def _identity_rejected(message: str) -> bool:
     return "428C9" in message and "GENERATED ALWAYS" in message
+
+
+def _supabase_fk_rejected(message: str) -> bool:
+    normalized = message.replace(chr(92) + '"', '"')
+    return bool(re.search(r'Supabase (?:insert|upsert) failed \(409\):\s*\{\s*"code"\s*:\s*"23503"', normalized))
 
 
 def _row_key(row: dict, columns: list[str]) -> str | None:
@@ -418,6 +423,7 @@ class MigrationService:
         run_async: bool = True,
         included_pair_ids: Optional[List[str]] = None,
         batch_size: Optional[int] = None,
+        table_order: Optional[List[str]] = None,
     ) -> MigrationRun:
         pms = pair_mapping_service.get_set(tenant_id, pair_mapping_set_id)
         if pms and pms.project_id != project_id:
@@ -474,10 +480,18 @@ class MigrationService:
             source_connector_type=src_sys.connector_type if src_sys else "",
             target_connector_type=tgt_sys.connector_type if tgt_sys else "",
             table_load_configs=table_configs,
+            table_order=table_order,
             review_mode=ReviewMode(review_mode.upper()),
             policy_waivers=policy_waivers or [],
             created_by=actor,
         )
+        if tgt_sys:
+            plan = self.preview_table_order(tenant_id, manifest, pms, tgt_sys, [])
+            by_target = {cfg.target_table: cfg for cfg in table_configs}
+            table_configs = manifest.table_load_configs = [by_target[item["table"]] for item in plan]
+        elif table_order is not None:
+            ordered_tables(table_configs, {}, table_order)
+
         manifest.manifest_hash = compute_sha256(
             manifest.model_dump(mode="json", exclude={"manifest_hash"})
         )
@@ -600,6 +614,8 @@ class MigrationService:
         description: Optional[str] = None,
         version_tag: str = "1.0.0",
         included_pair_ids: Optional[List[str]] = None,
+        table_order: Optional[List[str]] = None,
+        batch_size: Optional[int] = None,
     ) -> MigrationRun:
         pms = pair_mapping_service.get_set(tenant_id, pair_mapping_set_id)
         if pms and pms.project_id != project_id:
@@ -640,6 +656,7 @@ class MigrationService:
             version_tag=resolved_version,
             pair_mapping_set_id=pms.set_id,
             mapping_content_hash=pms.content_hash,
+            batch_size=batch_size,
             ontology_version_id=pms.ontology_version_id,
             source_system_id=pms.source_system_id or "",
             target_system_id=pms.target_system_id or "",
@@ -648,10 +665,18 @@ class MigrationService:
             source_connector_type=src_sys.connector_type if src_sys else "",
             target_connector_type=tgt_sys.connector_type if tgt_sys else "",
             table_load_configs=table_configs,
+            table_order=table_order,
             review_mode=ReviewMode(review_mode.upper()),
             policy_waivers=policy_waivers or [],
             created_by=actor,
         )
+        if tgt_sys:
+            plan = self.preview_table_order(tenant_id, manifest, pms, tgt_sys, [])
+            by_target = {cfg.target_table: cfg for cfg in table_configs}
+            table_configs = manifest.table_load_configs = [by_target[item["table"]] for item in plan]
+        elif table_order is not None:
+            ordered_tables(table_configs, {}, table_order)
+
         manifest.manifest_hash = compute_sha256(
             manifest.model_dump(mode="json", exclude={"manifest_hash"})
         )
@@ -719,7 +744,8 @@ class MigrationService:
             self._start_worker(self._execute_pipeline, tenant_id, run.run_id, manifest.manifest_id, actor)
         return run
 
-    def retry_run(self, tenant_id: str, previous: MigrationRun, actor: str, use_target_identities: bool = False) -> MigrationRun:
+    def retry_run(self, tenant_id: str, previous: MigrationRun, actor: str, use_target_identities: bool = False,
+                  retry_foreign_keys: bool = False) -> MigrationRun:
         with self._staging_condition:
             latest = store.get_migration_run(tenant_id, previous.run_id)
             if not latest:
@@ -731,7 +757,10 @@ class MigrationService:
                     return existing
                 raise PlatformException(code="RETRY_EXISTS", message="A retry was already created for this attempt.", status_code=409)
             worker = getattr(store, "_migration_conn_cache", {}).get(previous.run_id, {})
-            if previous.state not in {"FAILED", "ABORTED", "PAUSED"} or worker.get("staging_active") or worker.get("loading_active") or any(
+            states = {"FAILED", "ABORTED", "PAUSED"}
+            if retry_foreign_keys:
+                states.add("EXCEPTION_REVIEW")
+            if previous.state not in states or worker.get("staging_active") or worker.get("loading_active") or any(
                 table.state == "LOADING" for table in previous.table_statuses
             ):
                 raise PlatformException(code="INVALID_STATE", message="Resume a paused worker or wait for the current attempt to stop.", status_code=409)
@@ -742,15 +771,43 @@ class MigrationService:
             rejected_identity_batch = bool(previous.rows_failed and messages) and len(previous.error_records) < 500 and all(
                 _identity_rejected(message) for message in messages
             )
-            if previous.rows_loaded or any(table.rows_loaded for table in previous.table_statuses) or (
+            if not retry_foreign_keys and (previous.rows_loaded or any(table.rows_loaded for table in previous.table_statuses) or (
                 (previous.load_started_at or any(table.write_started_at for table in previous.table_statuses))
                 and not rejected_identity_batch
-            ):
+            )):
                 raise PlatformException(code="RETRY_UNSAFE", message="Target writes may have committed. Verify the destination before starting another migration.", status_code=409)
 
             manifest = store.get_migration_manifest(tenant_id, previous.manifest_id)
             if not manifest:
                 raise PlatformException(code="MANIFEST_NOT_FOUND", message="The migration configuration is unavailable.", status_code=404)
+            if retry_foreign_keys:
+                rejected = {}
+                for error in previous.error_records:
+                    rejected.setdefault(error.target_table, []).append(error.error_message)
+                eligible = {
+                    table.target_table for table in previous.table_statuses
+                    if table.state == "FAILED" and table.rows_failed > 0 and not table.rows_loaded
+                    and rejected.get(table.target_table)
+                    and all(_supabase_fk_rejected(msg) for msg in rejected[table.target_table])
+                }
+                configs = [cfg for cfg in manifest.table_load_configs if cfg.target_table in eligible
+                           and cfg.load_mode != LoadMode.REPLACE]
+                if (not configs or use_target_identities or len(previous.error_records) >= 500
+                        or manifest.target_connector_type.lower() != "supabase"):
+                    raise PlatformException(
+                        code="FOREIGN_KEY_RETRY_UNAVAILABLE",
+                        message="No table has a confirmed foreign-key rejection with zero acknowledged writes.",
+                        remediation_hint="Review the errors and confirm which tables can be safely loaded again.",
+                        status_code=409,
+                    )
+                retry_targets = {cfg.target_table for cfg in configs}
+                manifest = manifest.model_copy(update={
+                    "manifest_id": f"man-{uuid.uuid4().hex[:12]}", "table_load_configs": configs,
+                    "table_order": [table for table in manifest.table_order if table in retry_targets] if manifest.table_order else None,
+                    "review_mode": ReviewMode.STRICT, "created_by": actor, "created_at": time.time(),
+                })
+                manifest.manifest_hash = compute_sha256(manifest.model_dump(mode="json", exclude={"manifest_hash"}))
+                store.save_migration_manifest(tenant_id, manifest)
             if use_target_identities:
                 if not rejected_identity_batch or manifest.target_connector_type.lower() != "supabase":
                     raise PlatformException(code="IDENTITY_RETRY_UNAVAILABLE", message="No confirmed Supabase identity rejection is available for this run.", status_code=409)
@@ -790,7 +847,8 @@ class MigrationService:
                 table_statuses=[MigrationTableStatus(source_table=cfg.source_table, target_table=cfg.target_table,
                     load_mode=cfg.load_mode.value) for cfg in manifest.table_load_configs],
             )
-            self._log_run(attempt, f"Retry of migration {previous.run_id}.")
+            self._log_run(attempt, f"Retry of migration {previous.run_id}." if not retry_foreign_keys else
+                          f"Foreign-key retry of {previous.run_id}: {', '.join(cfg.target_table for cfg in manifest.table_load_configs)}.")
             self._persist_run(tenant_id, attempt)
             previous.retry_run_id = attempt.run_id
             self._persist_run(tenant_id, previous)
@@ -1003,11 +1061,16 @@ class MigrationService:
             ts.rows_transformed = len(transformed)
             run.rows_transformed += len(transformed)
 
-            _, parents, foreign_keys = self._dependency_plan(tenant_id, manifest, pms, tgt_conn)
+            order, parents, foreign_keys = self._dependency_plan(tenant_id, manifest, pms, tgt_conn)
             pending = parents.get(cfg.target_table, set()) - {cfg.target_table}
+            if manifest.table_order is not None:
+                for previous in order:
+                    if previous.target_table == cfg.target_table:
+                        break
+                    pending.add(previous.target_table)
             pending &= {table.target_table for table in run.table_statuses if table.state != "COMPLETED"}
             if pending:
-                raise RuntimeError(f"Load the parent tables first: {', '.join(sorted(pending))}. Then retry {cfg.target_table}.")
+                raise RuntimeError(f"Complete these earlier tables first: {', '.join(sorted(pending))}. Then retry {cfg.target_table}.")
             self._check_parent_keys(tgt_conn, cfg.target_table, transformed, foreign_keys.get(cfg.target_table, []))
 
             # 3. Load rows into destination connector
@@ -1465,6 +1528,10 @@ class MigrationService:
         store._migration_conn_cache[run.run_id]["spool_dir"] = spool_dir
 
         total_rows_written = 0
+        append_configs = [cfg for cfg in manifest.table_load_configs if cfg.load_mode == LoadMode.APPEND]
+        destination_keys, destination_defaults = self._destination_key_groups(
+            tenant_id, manifest.project_id, manifest.target_system_id, tgt_conn, append_configs,
+        ) if append_configs and callable(getattr(tgt_conn, "has_matching_keys", None)) else ({}, {})
 
         for cfg in manifest.table_load_configs:
             pair = next(
@@ -1525,6 +1592,30 @@ class MigrationService:
             os.replace(spool_path + ".partial", spool_path)
             if not transformed_count:
                 raise RuntimeError(f"No validated rows were staged for {cfg.source_table}.")
+            if cfg.load_mode == LoadMode.APPEND and destination_keys.get(cfg.target_table):
+                try:
+                    with open(spool_path, encoding="utf-8") as staged:
+                        sample = [json.loads(line) for line in islice(staged, 20)]
+                    collision = self._append_key_conflict(
+                        tgt_conn, cfg, sample, destination_keys[cfg.target_table], destination_defaults.get(cfg.target_table, {}),
+                    )
+                except Exception:
+                    collision = ()
+                    run.warnings.append(f"{cfg.target_table}: existing destination keys could not be verified. Check destination read permissions.")
+                if collision:
+                    fields = list(collision)
+                    run.blocking_validation_failures += 1
+                    message = (
+                        f"{cfg.target_table}: Append conflicts with an existing ({', '.join(fields)}) key. "
+                        "Exclude the table if it is already loaded, or review the unique-key mapping before retrying."
+                    )
+                    run.warnings.append(message)
+                    self._log_run(run, message, table=cfg.target_table, level="ERROR")
+                    store.add_validation_result(tenant_id, ValidationResult(
+                        run_id=run.run_id, rule_id="VAL-DESTINATION-KEY", validation_level="Uniqueness",
+                        severity=RuleSeverity.ERROR, passed=False, total_records=len(sample), failed_count=1,
+                        details={"target_table": cfg.target_table, "target_fields": fields, "reason": message},
+                    ))
             if cfg.primary_key_columns:
                 store.add_validation_result(tenant_id, ValidationResult(
                     run_id=run.run_id, rule_id="VAL-UNIQUE-KEY", validation_level="Uniqueness",
@@ -1865,23 +1956,197 @@ class MigrationService:
             with self._staging_condition:
                 cache.pop("loading_active", None)
 
-    def _dependency_plan(self, tenant_id, manifest, approved, connector):
+    def preview_table_order(self, tenant_id, manifest, approved, target, findings):
+        try:
+            connector = self._resolve_connector_for_system(tenant_id, target) if target else None
+        except Exception as exc:
+            raise PlatformException(
+                code="MIGRATION_DEPENDENCY_DISCOVERY_FAILED",
+                message="The destination connector could not be opened to check table dependencies.",
+                remediation_hint="Verify the destination connector configuration, then retry preflight.",
+                status_code=422,
+            ) from exc
+        ordered, parents, _ = self._dependency_plan(tenant_id, manifest, approved, connector, findings=findings)
+        selected = {cfg.target_table for cfg in ordered}
+        for cfg in ordered:
+            missing = sorted(parents.get(cfg.target_table, set()) - selected)
+            if missing:
+                findings.append({
+                    "severity": "warning", "code": "PARENT_TABLE_OUTSIDE_RUN",
+                    "table": cfg.target_table, "fields": [],
+                    "message": f"{cfg.target_table} depends on tables outside this run: {', '.join(missing)}.",
+                    "hint": "Include the parent tables or confirm their required keys already exist in the destination.",
+                })
+        return [
+            {"table": cfg.target_table, "parents": sorted(parents.get(cfg.target_table, set()) & selected - {cfg.target_table})}
+            for cfg in ordered
+        ]
+
+    def _destination_key_groups(self, tenant_id, project_id, target_id, connector, configs):
+        groups = observed_unique_columns(store.list_migration_runs(tenant_id, project_id=project_id), target_id)
+        catalog = getattr(connector, "schema_catalog", None)
+        native = getattr(connector, "schema_constraints", None)
+        tables = []
+        try:
+            if callable(catalog):
+                tables, constraints = catalog()
+            elif callable(native):
+                constraints = native()
+                tables = connector.list_tables()
+            else:
+                constraints = []
+        except Exception:
+            constraints = []
+        defaults = {}
+        for table in tables:
+            values = {}
+            for column in table.get("columns", []):
+                default = column.get("default")
+                if constraints is None and isinstance(default, (str, int, float, bool)):
+                    values[column["name"]] = default
+                elif isinstance(default, str):
+                    literal = re.fullmatch(r"'((?:[^']|'')*)'(?:::[\w .\[\]]+)?", default)
+                    if literal:
+                        values[column["name"]] = literal[1].replace("''", "'")
+                    elif re.fullmatch(r"-?\d+(?:\.\d+)?", default):
+                        values[column["name"]] = default
+            if values:
+                defaults[table["name"]] = values
+        for constraint in constraints or []:
+            if constraint["kind"] in {"PRIMARY KEY", "UNIQUE"} and constraint["columns"]:
+                groups.setdefault(constraint["table_name"], set()).add(tuple(constraint["columns"]))
+        for cfg in configs:
+            if cfg.primary_key_columns:
+                groups.setdefault(cfg.target_table, set()).add(tuple(cfg.primary_key_columns))
+            if cfg.additional_unique_columns:
+                groups.setdefault(cfg.target_table, set()).add(tuple(cfg.additional_unique_columns))
+        return groups, defaults
+
+    @staticmethod
+    def _append_key_conflict(connector, cfg, records, groups, defaults, deadline=None):
+        for fields in sorted(groups):
+            if set(fields) & set(cfg.generated_integer_keys):
+                continue
+            keys = [tuple(record.get(field, defaults.get(field)) for field in fields) for record in records]
+            keys = [key for key in keys if all(value is not None for value in key)]
+            if keys:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("Destination check budget exhausted")
+                if connector.has_matching_keys(cfg.target_table, fields, keys):
+                    return fields
+        return ()
+
+    def preview_destination_conflicts(self, tenant_id, mapping, target, configs, findings):
+        candidates = [cfg for cfg in configs if cfg.load_mode == LoadMode.APPEND]
+        checked = 0
+        source = store.get_system(tenant_id, mapping.source_system_id) if mapping.source_system_id else None
+        if not source or not target or not candidates:
+            return {"checked_tables": 0, "append_tables": len(candidates), "sample_limit": 20}
+        connector = self._resolve_connector_for_system(tenant_id, target)
+        if not callable(getattr(connector, "has_matching_keys", None)):
+            return {"checked_tables": 0, "append_tables": len(candidates), "sample_limit": 20}
+        src_conn = self._resolve_connector_for_system(tenant_id, source)
+        groups, defaults = self._destination_key_groups(tenant_id, mapping.project_id, target.system_id, connector, candidates)
+        pairs = {(pair.source_table, pair.target_table): pair for pair in mapping.pairs}
+        # Prioritize known secondary constraints, then bound both the source reads and destination probes.
+        candidates.sort(key=lambda cfg: not any(tuple(cfg.primary_key_columns) != key for key in groups.get(cfg.target_table, ())))
+        deadline = time.monotonic() + 12
+        for cfg in candidates[:8]:
+            if time.monotonic() >= deadline:
+                break
+            rule = self._build_rule_package_from_pair(pairs[(cfg.source_table, cfg.target_table)])
+            rule.compiled_plan["masking_columns"] = cfg.masking_columns
+            table_defaults = defaults.get(cfg.target_table, {})
+            keys = {key for key in groups.get(cfg.target_table, ())
+                    if set(key) <= (rule.compiled_plan["transforms"].keys() | table_defaults.keys())
+                    and not set(key) & set(cfg.generated_integer_keys)}
+            if not keys:
+                continue
+            try:
+                rows = list(islice(src_conn.read_table(cfg.source_table, limit=20), 20))
+                transformed = transform_worker.execute_partition(
+                    tenant_id, "", "destination-preflight", rows, rule, "", record_lineage=False,
+                )["transformed_records"]
+                conflict = self._append_key_conflict(connector, cfg, transformed, keys, table_defaults, deadline)
+            except Exception:
+                findings.append({
+                    "severity": "warning", "code": "DESTINATION_KEY_CHECK_UNAVAILABLE",
+                    "table": cfg.target_table, "fields": [],
+                    "message": f"Could not verify existing destination keys for {cfg.target_table}.",
+                    "hint": "Check source and target read permissions. Supabase row-level security can hide rows from a REST key.",
+                })
+                continue
+            checked += 1
+            if conflict:
+                hint = (
+                    "Exclude this table if it is already loaded, or use an empty destination. "
+                    "If the rows should update existing records, revise the mapping to match a destination unique key "
+                    "and verify that the chosen load mode uses it."
+                )
+                findings.append({
+                    "severity": "error", "code": "DESTINATION_APPEND_CONFLICT", "table": cfg.target_table,
+                    "fields": list(conflict), "message": f"Append would collide with an existing {cfg.target_table} key.",
+                    "hint": hint,
+                })
+        return {"checked_tables": checked, "append_tables": len(candidates), "sample_limit": 20}
+
+    def _dependency_plan(self, tenant_id, manifest, approved, connector, findings=None):
         references = observed_references(
             store.list_migration_runs(tenant_id, project_id=manifest.project_id), manifest.target_system_id,
         ) if manifest.target_system_id else {}
         parents = {cfg.target_table: set(cfg.depends_on) for cfg in manifest.table_load_configs}
         if approved:
+            selected_pairs = {(cfg.source_table, cfg.target_table) for cfg in manifest.table_load_configs}
             for pair in approved.pairs:
-                parents.setdefault(pair.target_table, set()).update(pair.depends_on)
+                if (pair.source_table, pair.target_table) in selected_pairs:
+                    parents[pair.target_table].update(pair.depends_on)
         for table, relations in references.items():
             parents.setdefault(table, set()).update(parent for parent, _ in relations)
         discover = getattr(connector, "migration_foreign_keys", None)
+        hints = getattr(connector, "migration_dependency_hints", None)
+        catalog = getattr(connector, "schema_constraints", None)
         foreign_keys = {}
-        for relation in discover() if callable(discover) else []:
-            foreign_keys.setdefault(relation["child"], []).append(relation)
-            if relation["parent_schema"] == getattr(connector, "schema", relation["parent_schema"]):
-                parents.setdefault(relation["child"], set()).add(relation["parent"])
-        return ordered_tables(manifest.table_load_configs, parents), parents, foreign_keys
+        selected = {cfg.target_table for cfg in manifest.table_load_configs}
+        try:
+            for relation in discover() if callable(discover) else []:
+                foreign_keys.setdefault(relation["child"], []).append(relation)
+                if relation["parent_schema"] == getattr(connector, "schema", relation["parent_schema"]):
+                    parents.setdefault(relation["child"], set()).add(relation["parent"])
+                else:
+                    parents.setdefault(relation["child"], set()).add(f"{relation['parent_schema']}.{relation['parent']}")
+            complete = callable(discover) or isinstance(connector, MemoryConnector)
+            if callable(hints):
+                edges, complete = hints()
+                for child, parent in edges:
+                    parents.setdefault(child, set()).add(parent)
+            elif not complete and callable(catalog):
+                for constraint in catalog() or []:
+                    if constraint["kind"] != "FOREIGN KEY":
+                        continue
+                    child = constraint["table_name"]
+                    parent = constraint["referenced_table"]
+                    namespace = constraint.get("table_schema")
+                    target_namespace = constraint.get("referenced_schema")
+                    if namespace and f"{namespace}.{child}" in selected:
+                        child = f"{namespace}.{child}"
+                    if target_namespace and (target_namespace != namespace or f"{target_namespace}.{parent}" in selected):
+                        parent = f"{target_namespace}.{parent}"
+                    parents.setdefault(child, set()).add(parent)
+                complete = True
+        except Exception as exc:
+            raise PlatformException(
+                code="MIGRATION_DEPENDENCY_DISCOVERY_FAILED",
+                message="The destination's foreign-key metadata could not be read.",
+                remediation_hint="Check the destination connection and its catalog permissions, then retry preflight.",
+                status_code=422,
+            ) from exc
+        if findings is not None and not complete:
+            findings.append({
+                "severity": "warning", "code": "PARTIAL_DEPENDENCY_COVERAGE", "fields": [],
+                "message": "The destination does not expose its full foreign-key catalog. Order was checked against available metadata and declared dependencies.",
+                "hint": "For Supabase, add a PostgreSQL connection string to check composite foreign keys.",
+            })
+        return ordered_tables(manifest.table_load_configs, parents, manifest.table_order), parents, foreign_keys
 
     def _check_parent_keys(self, connector, table, records, references):
         for relation in references:
@@ -2112,7 +2377,16 @@ class MigrationService:
                         raw_payload=records[idx_rj] if idx_rj < len(records) else None,
                     )
                 if not run.error and res.accepted_records == 0:
-                    run.error = f"Database write failed for {target_table}: {res.rejection_reasons[0]}"
+                    reason = res.rejection_reasons[0]
+                    reference = foreign_key_reference(reason)
+                    if reference:
+                        parent, fields = reference
+                        run.error = (
+                            f"{target_table} was rejected because {parent} is missing a key required by "
+                            f"({', '.join(fields)}). Load or fix the parent keys, then review a retry of the rejected tables."
+                        )
+                    else:
+                        run.error = f"Database write failed for {target_table}: {reason}"
         except Exception as e:  # noqa: BLE001
             run.rows_failed += len(records)
             self._log_run(run, f"Target write failed for {len(records):,} rows", table=target_table, level="ERROR")
@@ -2301,6 +2575,17 @@ class MigrationService:
                 raise PlatformException(code="GENERATED_KEY_VALIDATION_REQUIRED", message=f"Keep generated keys in primary-key validation for {pair.target_table}.", status_code=422)
             material_columns = {column.target_column for column in pair.columns
                                 if column.matched_source_column or column.generation_keys or column.default_value not in (None, "")}
+            additional_unique = list(dict.fromkeys(ovr.get("additional_unique_columns") or []))
+            available_columns = {column.target_column for column in pair.columns}
+            if target_dataset:
+                available_columns.update(field.name for field in target_dataset.fields)
+            if set(additional_unique) - (available_columns - generated_keys):
+                raise PlatformException(
+                    code="INVALID_ADDITIONAL_UNIQUE_KEY",
+                    message=f"{pair.target_table}: an additional unique-key column is unavailable or database-generated.",
+                    remediation_hint="Enter destination columns from one unique constraint. Each must have a mapped value or a literal database default.",
+                    details={"table": pair.target_table, "fields": additional_unique}, status_code=422,
+                )
             target_keys = set(pk_cols) | set(resolved_pk)
             unsafe_key_defaults = {column.target_column for column in pair.columns if column.target_column in target_keys and column.default_value}
             missing_keys = sorted((target_keys - material_columns) | unsafe_key_defaults)
@@ -2343,6 +2628,7 @@ class MigrationService:
                     target_table=pair.target_table,
                     load_mode=LoadMode(resolved_load_mode),
                     primary_key_columns=resolved_pk,
+                    additional_unique_columns=additional_unique,
                     generated_integer_keys=sorted(generated_keys),
                     depends_on=pair.depends_on,
                     control_total_columns=list(dict.fromkeys(totals)),

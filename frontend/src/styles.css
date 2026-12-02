@@ -589,9 +589,8 @@ body { margin: 0; min-width: 320px; background: var(--studio-canvas); color: var
 .studio-content:has(.studio-connector-browser) > .studio-page-bar { display: none; }
 .studio-content:has(.studio-connector-browser) > .studio-workspace { padding: 0; }
 .studio-connector-browser { display: flex; flex-direction: column; height: 100dvh; min-width: 0; background: var(--studio-canvas); }
-.studio-connector-toolbar { flex: none; padding: 7px 12px; box-shadow: 0 1px 8px #16335416; position: relative; z-index: 2; }
-.studio-connector-toolbar h1 { font-size: 16px; }
-.studio-connector-toolbar .studio-theme-toggle { width: 27px; height: 27px; }
+.studio-connector-toolbar { flex: none; padding: 12px clamp(12px, 2vw, 22px); background: var(--studio-canvas); box-shadow: 0 2px 14px #16335413; position: relative; z-index: 12; }
+.studio-connector-toolbar h1 { font-size: 19px; }
 .studio-connector-grid { display: grid; flex: 1; min-height: 0; grid-template-columns: minmax(190px, 250px) minmax(0, 1fr); }
 .studio-connector-catalog, .studio-connector-data { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
 .studio-connector-catalog { border-inline-end: 1px solid var(--studio-hairline); }

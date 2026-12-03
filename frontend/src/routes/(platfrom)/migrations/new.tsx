@@ -116,6 +116,7 @@ function NewMigrationPage() {
   const [selectedTables, setSelectedTables] = useState<Record<string, boolean>>({});
   const [tableLoadModes, setTableLoadModes] = useState<Record<string, 'UPSERT' | 'APPEND' | 'REPLACE'>>({});
   const [uniqueKeys, setUniqueKeys] = useState<Record<string, string[]>>({});
+  const [maskingColumns, setMaskingColumns] = useState<Record<string, string[]>>({});
   const [tableSearch, setTableSearch] = useState('');
   const [selectedOnly, setSelectedOnly] = useState(false);
   const [tablePage, setTablePage] = useState(0);
@@ -207,8 +208,9 @@ function NewMigrationPage() {
     return { project_id: projectId, pair_mapping_set_id: selectedSet.set_id, review_mode: reviewMode,
       included_pair_ids: pairs.map(pair => pair.pair_id),
       table_load_overrides: pairs.map(pair => ({ source_table: pair.source_table, target_table: pair.target_table,
-        load_mode: tableLoadModes[pair.pair_id] || 'UPSERT', additional_unique_columns: uniqueKeys[pair.pair_id] })) };
-  }, [projectId, selectedSet, selectedTables, tableLoadModes, reviewMode, uniqueKeys]);
+        load_mode: tableLoadModes[pair.pair_id] || 'UPSERT', additional_unique_columns: uniqueKeys[pair.pair_id],
+        masking_columns: maskingColumns[pair.pair_id] })) };
+  }, [projectId, selectedSet, selectedTables, tableLoadModes, reviewMode, uniqueKeys, maskingColumns]);
   const [preflightRetry, setPreflightRetry] = useState(0);
   useEffect(() => {
     if (!preflightPayload) return;
@@ -253,6 +255,7 @@ function NewMigrationPage() {
     setSelectedOnly(false);
     setTablePage(0);
     setUniqueKeys({});
+    setMaskingColumns({});
     const chosen = mappingSets.find((s) => s.set_id === setId);
     if (chosen) {
       setName(chosen.name ? `${chosen.name} Migration` : 'Data Pipeline Migration');
@@ -489,6 +492,9 @@ function NewMigrationPage() {
                     const included = !!selectedTables[p.pair_id];
                     const mode = tableLoadModes[p.pair_id] || 'UPSERT';
                     const requiresAppend = p.columns.some(column => column.transformation_rule === 'generate_key_integer');
+                    const maskable = p.columns.filter(column => !column.target_primary_key &&
+                      column.transformation_rule !== 'generate_key_integer' &&
+                      (column.matched_source_column || column.generation_keys?.length || column.default_value));
 
                     return (
                       <div
@@ -561,6 +567,26 @@ function NewMigrationPage() {
                               }} />
                           </label>
                         </details>}
+                        {included && p.requires_masking && <details open className="w-full shrink-0 space-y-1 text-xs sm:w-44">
+                          <summary className="cursor-pointer font-semibold">Masking required</summary>
+                          <div className="max-h-32 space-y-1 overflow-auto rounded-md bg-muted p-2">
+                            {maskable.length === 0 && <p>Map eligible sensitive columns in Schema Mapping.</p>}
+                            {maskable.map(column => {
+                              const name = column.target_column;
+                              const approvedMask = column.transformation_rule === 'mask';
+                              const active = approvedMask || !!maskingColumns[p.pair_id]?.includes(name);
+                              return <label key={name} className="flex items-center gap-2 break-all">
+                                <input type="checkbox" checked={active} disabled={approvedMask} onChange={event => {
+                                  const checked = event.target.checked;
+                                  setMaskingColumns(current => ({ ...current, [p.pair_id]: checked
+                                    ? [...(current[p.pair_id] ?? []), name]
+                                    : (current[p.pair_id] ?? []).filter(field => field !== name) }));
+                                }} />
+                                {name}
+                              </label>;
+                            })}
+                          </div>
+                        </details>}
                       </div>
                     );
                   })}
@@ -616,7 +642,7 @@ function NewMigrationPage() {
                 <button type="button" className="underline" onClick={() => { setPreflight(undefined); setPreflightRetry(value => value + 1); }}>Retry</button>
               </div>}
               {currentPreflight?.report && <p className="text-sm text-muted-foreground">
-                {currentPreflight.report.ready ? 'No blocking issues were found in the checks below.' : 'Resolve the blocking issues below before creating this migration.'}
+                {currentPreflight.report.ready ? 'Connection and configuration checks passed. Destination coverage is shown below.' : 'Resolve the blocking issues below before creating this migration.'}
               </p>}
               {currentPreflight?.report?.destination_check && (() => {
                 const check = currentPreflight.report.destination_check;
@@ -634,6 +660,11 @@ function NewMigrationPage() {
                     const pair = selectedSet?.pairs.find(pair => pair.target_table === issue.table && selectedTables[pair.pair_id]);
                     if (pair) handleToggleTable(pair.pair_id);
                   }}>Exclude {issue.table} from this run</button>}
+                  {issue.code === 'MASKING_COLUMNS_REQUIRED' && <button type="button" className="mt-2 text-xs font-semibold text-primary underline" onClick={() => {
+                    setTableSearch(issue.table ?? '');
+                    setTablePage(0);
+                    setSelectedOnly(true);
+                  }}>Find {issue.table} masking settings</button>}
                 </li>)}
               </ul>
               {currentPreflight?.report?.findings.length && selectedSet ? <Link to="/schema-mapping/$id" params={{ id: selectedSet.set_id }} search={{ project_id: projectId, review: true }} className="studio-utility">Review and fix column mapping</Link> : null}

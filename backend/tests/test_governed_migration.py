@@ -29,6 +29,33 @@ from app.sdk.connectors.memory_connector import MemoryConnector
 from app.services import migration_service as migration
 
 
+def test_masking_preflight_and_draft_start_block_before_worker(monkeypatch):
+    service = migration.MigrationService()
+    pair = PairBlock(pair_id="vendor", source_table="vendors", target_table="lfa1", requires_masking=True, columns=[
+        ColumnRule(target_column="contact_email", matched_source_column="email"),
+    ])
+    mapping = PairMappingSet(project_id="project", status=SetStatus.APPROVED, pairs=[pair])
+    findings = []
+    configs = service._build_table_configs(mapping, None, findings=findings)
+    assert any(issue["code"] == "MASKING_COLUMNS_REQUIRED" and issue["table"] == "lfa1" for issue in findings)
+    with pytest.raises(PlatformException, match="lfa1 requires masking"):
+        service._build_table_configs(mapping, None)
+    fixed = service._build_table_configs(mapping, [{
+        "source_table": "vendors", "target_table": "lfa1", "masking_columns": ["contact_email"],
+    }])
+    assert fixed[0].masking_columns == ["contact_email"]
+
+    manifest = MigrationManifest(project_id="project", table_load_configs=configs)
+    draft = MigrationRun(state="DRAFT", manifest_id=manifest.manifest_id)
+    monkeypatch.setattr(migration.store, "get_migration_run", lambda *_: draft)
+    monkeypatch.setattr(migration.store, "get_migration_manifest", lambda *_: manifest)
+    monkeypatch.setattr(migration.pair_mapping_service, "get_approved_mapping", lambda *_: mapping)
+    monkeypatch.setattr(service, "_start_worker", lambda *_: pytest.fail("The worker must not start"))
+    with pytest.raises(PlatformException, match="lfa1 requires masking"):
+        service.start_draft_or_run("tenant", draft.run_id)
+    assert draft.state == "DRAFT"
+
+
 @pytest.mark.parametrize("mode", ["STANDARD", "REHEARSAL", "DUPLICATE", "SUPABASE_IDENTITY"])
 def test_full_migration_stages_all_batches_and_records_evidence(monkeypatch, tmp_path, mode):
     rows = [{"id": i, "first": f"First{i}", "last": "Example", "amount": i * 10} for i in range(1, 8)]

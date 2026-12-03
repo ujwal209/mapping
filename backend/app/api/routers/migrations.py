@@ -90,17 +90,12 @@ def preview_migration_preflight(req: CreateRunRequest, auth: AuthContext = Depen
         if not any(item["severity"] == "error" for item in findings):
             manifest = MigrationManifest(
                 project_id=req.project_id, target_system_id=mapping.target_system_id or "",
+                source_system_id=mapping.source_system_id or "", pair_mapping_set_id=mapping.set_id,
                 table_load_configs=configs, table_order=req.table_order,
             )
-            load_order = migration_service.preview_table_order(auth.tenant_id, manifest, mapping, target, findings)
-            try:
-                destination_check = migration_service.preview_destination_conflicts(auth.tenant_id, mapping, target, configs, findings)
-            except Exception:
-                findings.append({
-                    "severity": "warning", "code": "DESTINATION_KEY_CHECK_UNAVAILABLE", "fields": [],
-                    "message": "Destination key checks could not be completed.",
-                    "hint": "Check the source and destination connections, then retry preflight.",
-                })
+            destination_check = migration_service.screen_migration_start(auth.tenant_id, manifest, mapping, findings)
+            if not any(issue["severity"] == "error" for issue in findings):
+                load_order = migration_service.preview_table_order(auth.tenant_id, manifest, mapping, target, findings)
         if target and str(target.connector_type).lower() == "supabase":
             for config in configs:
                 if config.generated_integer_keys:

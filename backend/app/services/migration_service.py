@@ -492,6 +492,7 @@ class MigrationService:
         elif table_order is not None:
             ordered_tables(table_configs, {}, table_order)
 
+        self.screen_migration_start(tenant_id, manifest, pms)
         manifest.manifest_hash = compute_sha256(
             manifest.model_dump(mode="json", exclude={"manifest_hash"})
         )
@@ -721,6 +722,14 @@ class MigrationService:
         actor: str = "system",
         run_async: bool = True,
     ) -> MigrationRun:
+        draft = store.get_migration_run(tenant_id, run_id)
+        if draft and draft.state == "DRAFT":
+            spec = store.get_migration_manifest(tenant_id, draft.manifest_id)
+            if spec:
+                approved = pair_mapping_service.get_approved_mapping(tenant_id, spec.pair_mapping_set_id, spec.mapping_content_hash)
+                self.screen_migration_start(tenant_id, spec, approved)
+                target = store.get_system(tenant_id, spec.target_system_id)
+                self.preview_table_order(tenant_id, spec, approved, target, [])
         with self._staging_condition:
             run = store.get_migration_run(tenant_id, run_id)
             if not run:
@@ -1227,9 +1236,11 @@ class MigrationService:
         self,
         connector,
         source_table: str,
+        listed=None,
     ) -> tuple[bool, str]:
         try:
-            listed = {t["name"]: t for t in connector.list_tables()}
+            if listed is None:
+                listed = {t["name"]: t for t in connector.list_tables()}
         except Exception as e:  # noqa: BLE001
             return False, f"list_tables() failed: {e}"
 
@@ -1337,9 +1348,13 @@ class MigrationService:
         if src_conn is not None and manifest.table_load_configs:
             missing: List[str] = []
             empty: List[str] = []
+            try:
+                source_catalog = {t["name"]: t for t in src_conn.list_tables()}
+            except Exception:
+                source_catalog = {}
 
             for cfg in manifest.table_load_configs:
-                has_data, reason = self._probe_source_has_rows(src_conn, cfg.source_table)
+                has_data, reason = self._probe_source_has_rows(src_conn, cfg.source_table, source_catalog)
                 if has_data:
                     continue
                 if "not found" in reason:
@@ -1982,6 +1997,94 @@ class MigrationService:
             for cfg in ordered
         ]
 
+    @staticmethod
+    def _masking_findings(configs):
+        return [{
+            "severity": "error", "code": "MASKING_COLUMNS_REQUIRED", "table": cfg.target_table, "fields": [],
+            "message": f"{cfg.target_table} requires masking, but no columns are selected.",
+            "hint": "Select the sensitive destination columns under Masking on this table, or approve explicit Mask rules in Schema Mapping.",
+        } for cfg in configs if cfg.requires_masking and not cfg.masking_columns]
+
+    def screen_migration_start(self, tenant_id, manifest, approved, findings=None):
+        blocking = self._masking_findings(manifest.table_load_configs)
+        if not approved or approved.status != SetStatus.APPROVED or approved.project_id != manifest.project_id:
+            blocking.append({
+                "severity": "error", "code": "MAPPING_NOT_APPROVED", "fields": [],
+                "message": "The approved mapping for this run is unavailable.", "hint": "Approve the mapping and create a new run.",
+            })
+        systems = {}
+        config_valid = not blocking
+        for role, system_id in (("Source", manifest.source_system_id), ("Destination", manifest.target_system_id)):
+            system = store.get_system(tenant_id, system_id) if system_id else None
+            systems[role] = system
+            if not config_valid:
+                continue
+            try:
+                connector = self._resolve_connector_for_system(tenant_id, system) if system else None
+                health = connector.test_connection() if connector else {}
+                reachable = health.get("status") == "SUCCESS"
+            except Exception:
+                reachable = False
+            if not reachable:
+                blocking.append({
+                    "severity": "error", "code": f"{role.upper()}_CONNECTION_UNAVAILABLE", "fields": [],
+                    "message": f"{role} connection could not be verified.",
+                    "hint": f"Open the {role.lower()} connector, check its credentials and connectivity, and rerun preflight.",
+                })
+            else:
+                try:
+                    catalog = getattr(connector, "schema_catalog", None)
+                    list_schema = getattr(connector, "schema_tables", connector.list_tables)
+                    tables = catalog()[0] if callable(catalog) else list_schema()
+                    names = {table["name"] for table in tables}
+                except Exception:
+                    names = None
+                    blocking.append({
+                        "severity": "error", "code": f"{role.upper()}_SCHEMA_UNAVAILABLE", "fields": [],
+                        "message": f"{role} table metadata could not be verified.",
+                        "hint": f"Check schema visibility and metadata permissions on the {role.lower()} connector.",
+                    })
+                if names is not None:
+                    for cfg in manifest.table_load_configs:
+                        name = cfg.source_table if role == "Source" else cfg.target_table
+                        local_name = name.rsplit(".", 1)[-1]
+                        if name not in names and (role != "Source" or local_name not in names):
+                            blocking.append({
+                                "severity": "error", "code": f"{role.upper()}_TABLE_NOT_FOUND", "table": cfg.target_table, "fields": [],
+                                "message": f"{role} table {name} is missing or hidden from this connector.",
+                                "hint": "Check the table, schema, and connector permissions, or exclude this mapping pair.",
+                            })
+            if role == "Destination" and reachable and not isinstance(connector, MemoryConnector):
+                for cfg in manifest.table_load_configs:
+                    if cfg.load_mode == LoadMode.REPLACE:
+                        blocking.append({
+                            "severity": "error", "code": "REPLACE_UNSUPPORTED", "table": cfg.target_table, "fields": [],
+                            "message": f"Replace is unavailable for {cfg.target_table} because the destination has no supported recovery checkpoint.",
+                            "hint": "Choose Append or Upsert for this table.",
+                        })
+        report = None
+        if not blocking:
+            try:
+                report = self.preview_destination_conflicts(
+                    tenant_id, approved, systems["Destination"], manifest.table_load_configs, blocking,
+                )
+            except Exception:
+                blocking.append({
+                    "severity": "error", "code": "DESTINATION_KEY_CHECK_UNAVAILABLE", "fields": [],
+                    "message": "The destination key screening could not finish.",
+                    "hint": "Check the connections and read permissions, then rerun preflight.",
+                })
+        if findings is not None:
+            findings.extend(blocking)
+        else:
+            failure = next((issue for issue in blocking if issue["severity"] == "error"), None)
+            if failure:
+                raise PlatformException(
+                    code=failure["code"], message=failure["message"], remediation_hint=failure.get("hint"),
+                    details={"findings": blocking}, status_code=422,
+                )
+        return report
+
     def _destination_key_groups(self, tenant_id, project_id, target_id, connector, configs):
         groups = observed_unique_columns(store.list_migration_runs(tenant_id, project_id=project_id), target_id)
         catalog = getattr(connector, "schema_catalog", None)
@@ -2070,7 +2173,7 @@ class MigrationService:
                 conflict = self._append_key_conflict(connector, cfg, transformed, keys, table_defaults, deadline)
             except Exception:
                 findings.append({
-                    "severity": "warning", "code": "DESTINATION_KEY_CHECK_UNAVAILABLE",
+                    "severity": "error", "code": "DESTINATION_KEY_CHECK_UNAVAILABLE",
                     "table": cfg.target_table, "fields": [],
                     "message": f"Could not verify existing destination keys for {cfg.target_table}.",
                     "hint": "Check source and target read permissions. Supabase row-level security can hide rows from a REST key.",
@@ -2566,7 +2669,10 @@ class MigrationService:
             target_dataset = store.get_dataset(pms.tenant_id, pair.target_dataset_id) if pair.target_dataset_id else None
             pk_cols = [field.name for field in target_dataset.fields if field.is_primary_key] if target_dataset else [column.target_column for column in pair.columns if column.target_primary_key]
             resolved_pk = ovr.get("primary_key_columns") if ovr.get("primary_key_columns") is not None else pk_cols
-            resolved_masking = ovr.get("masking_columns") or [c.target_column for c in pair.columns if c.transformation_rule == "mask"]
+            resolved_masking = list(dict.fromkeys([
+                *(c.target_column for c in pair.columns if c.transformation_rule == "mask"),
+                *(ovr.get("masking_columns") or []),
+            ]))
             resolved_load_mode = (ovr.get("load_mode") or "APPEND").upper()
             generated_keys = {column.target_column for column in pair.columns if column.transformation_rule == "generate_key_integer"}
             if generated_keys and resolved_load_mode != "APPEND":
@@ -2637,6 +2743,15 @@ class MigrationService:
                     masking_columns=resolved_masking,
                     include_column_map=col_map,
                 )
+            )
+        masking_findings = self._masking_findings(configs)
+        if findings is not None:
+            findings.extend(masking_findings)
+        elif masking_findings:
+            issue = masking_findings[0]
+            raise PlatformException(
+                code=issue["code"], message=issue["message"], remediation_hint=issue["hint"],
+                details={"table": issue["table"]}, status_code=422,
             )
         if len({config.target_table for config in configs}) != len(configs):
             raise PlatformException(code="DUPLICATE_TARGET_TABLE", message="Choose one source table for each target table in this run.", status_code=422)

@@ -78,6 +78,10 @@ export interface PairMappingSet {
 }
 
 export type BulkResolution = "integer_keys" | "dismiss_optional"
+export interface MappingValidation {
+  findings: { pair_id: string; column: ColumnRule }[]
+  candidates: { pair_id: string; target_column: string; action: BulkResolution }[]
+}
 
 export const pairMappingApi = {
   resolveBulk: (setId: string, action: BulkResolution, expected_updated_at: number, expected_count: number) =>
@@ -86,6 +90,7 @@ export const pairMappingApi = {
       body: JSON.stringify({ action, expected_updated_at, expected_count }),
     }),
   keyChecks: (setId: string) => req<{ pair_id: string; column: ColumnRule }[]>(`/pair-mapping-sets/${encodeURIComponent(setId)}/key-checks`),
+  validation: (setId: string) => req<MappingValidation>(`/pair-mapping-sets/${encodeURIComponent(setId)}/validation`),
   reopen: (setId: string) => req<PairMappingSet>(`/pair-mapping-sets/${encodeURIComponent(setId)}/reopen`, { method: 'POST' }),
   clearMasking: (setId: string, pairIds: string[], expectedUpdatedAt: number) => req<PairMappingSet>(
     `/pair-mapping-sets/${encodeURIComponent(setId)}/clear-masking`, {

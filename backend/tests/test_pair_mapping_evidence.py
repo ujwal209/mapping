@@ -220,7 +220,10 @@ def test_bulk_review_saves_10000_optional_fixes_in_one_draft_write(monkeypatch):
     assert not writes
     assert draft.pairs[0].columns[0].needs_review
 
-    result = service.apply_bulk_resolution("tenant", draft, "dismiss_optional", draft.updated_at, 10000, "reviewer")
+    candidates = service.mapping_validation("tenant", draft)["candidates"]
+    assert len(candidates) == 10000
+    assert {candidate["action"] for candidate in candidates} == {"dismiss_optional"}
+    result = service.apply_bulk_resolution("tenant", draft, "dismiss_optional", draft.updated_at, len(candidates), "reviewer")
     saved = result["mapping"]
     assert result["updated"] == 10000
     assert writes == [("tenant", saved, {"expected_updated_at": draft.updated_at})]

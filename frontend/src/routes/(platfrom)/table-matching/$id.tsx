@@ -30,6 +30,7 @@ import {
   pairMappingApi,
   type PairMappingSet,
   type BulkResolution,
+  type MappingValidation,
   type PairBlock,
   type ColumnRule,
 } from "@/lib/pair-mapping-api";
@@ -122,7 +123,9 @@ export default function UnifiedMappingStudioPage() {
   return <MappingWorkflowEditor setId={id} project={project_id} mode="tables" />;
 }
 
-export function MappingWorkflowEditor(props: { setId: string; project?: string; mode: "tables" | "schema"; review?: boolean }) {
+export type SchemaMappingStep = "columns" | "transforms" | "checks" | "signoff";
+
+export function MappingWorkflowEditor(props: { setId: string; project?: string; mode: "tables" | "schema"; review?: boolean; step?: SchemaMappingStep }) {
   return (
     <Suspense fallback={<WorkspaceLoading label={props.mode === "tables" ? "Loading table matching…" : "Loading schema mapping…"} />}>
       <UnifiedStudioInner key={`${props.project ?? ""}:${props.setId}:${props.mode}:${props.review ?? false}`} {...props} />
@@ -130,7 +133,7 @@ export function MappingWorkflowEditor(props: { setId: string; project?: string; 
   );
 }
 
-function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; project?: string; mode: "tables" | "schema"; review?: boolean }) {
+function UnifiedStudioInner({ setId, project, mode, review, step: requestedStep }: { setId: string; project?: string; mode: "tables" | "schema"; review?: boolean; step?: SchemaMappingStep }) {
   const navigate = useNavigate();
   const projectId = resolveProjectId(project ?? null);
   const schemaPage = mode === "schema";
@@ -204,8 +207,8 @@ function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; p
 
   // Active Section View
   const [activeTab, setActiveTab] = useState<
-    "columns" | "transforms" | "tables" | "signoff"
-  >(schemaPage ? (review ? "signoff" : "columns") : "tables");
+    SchemaMappingStep | "tables"
+  >(schemaPage ? (requestedStep ?? (review ? "signoff" : "columns")) : "tables");
   const [selectedSchemaPairs, setSelectedSchemaPairs] = useState<Set<string>>(new Set());
   const [selectedFields, setSelectedFields] = useState<Record<string, string[]>>({});
   const [schemaTableQuery, setSchemaTableQuery] = useState("");
@@ -215,15 +218,16 @@ function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; p
     try {
       const saved = JSON.parse(sessionStorage.getItem(progressKey) ?? "null");
       if (saved && schemaPage) {
-        if (!review && ["columns", "transforms", "signoff"].includes(saved.step)) setActiveTab(saved.step);
+        if (!review && !requestedStep && ["columns", "transforms", "checks", "signoff"].includes(saved.step)) setActiveTab(saved.step);
         if (Number.isInteger(saved.pairIndex) && saved.pairIndex >= 0) setSelectedPairIndex(saved.pairIndex);
         if (typeof saved.search === "string") setColumnSearch(saved.search);
         if (saved.edits && typeof saved.edits === "object") setColumnEdits(saved.edits);
         if (saved.masking && typeof saved.masking === "object") setMaskingRequirements(saved.masking);
       }
     } catch { /* Storage can be disabled. */ }
+    if (schemaPage && requestedStep) setActiveTab(requestedStep);
     setRestoredProgress(true);
-  }, [progressKey, schemaPage, review]);
+  }, [progressKey, schemaPage, review, requestedStep]);
 
   useEffect(() => {
     if (!restoredProgress || !schemaPage || loading) return;
@@ -664,11 +668,11 @@ function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; p
     }
   };
 
-  const openSchema = (mappingSetId: string) => navigate({ to: "/schema-mapping/$id", params: { id: mappingSetId }, search: { project_id: projectId } });
+  const openSchema = (mappingSetId: string, step?: SchemaMappingStep) => navigate({ to: "/schema-mapping/$id", params: { id: mappingSetId }, search: { project_id: projectId, step } });
 
-  const continueToSchemas = async () => {
+  const continueToSchemas = async (step: SchemaMappingStep) => {
     if (!tms) return;
-    if (finalized && pms) { void openSchema(pms.set_id); return; }
+    if (finalized && pms) { void openSchema(pms.set_id, step); return; }
     if (!selectedPairs.length) {
       toast.error("Select at least one table pair to continue.");
       return;
@@ -689,7 +693,7 @@ function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; p
       });
       setPms(draft);
       setSelectedPairIndex(0);
-      await openSchema(draft.set_id);
+      await openSchema(draft.set_id, step);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Could not prepare column mapping.");
     } finally {
@@ -873,13 +877,13 @@ function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; p
     }
   };
 
-  const [keyCheck, setKeyCheck] = useState<{ mapping: PairMappingSet; findings?: { pair_id: string; column: ColumnRule }[]; error?: string }>();
+  const [keyCheck, setKeyCheck] = useState<{ mapping: PairMappingSet; findings?: MappingValidation["findings"]; candidates?: MappingValidation["candidates"]; error?: string }>();
   const [keyCheckRetry, setKeyCheckRetry] = useState(0);
   useEffect(() => {
-    if (activeTab !== "signoff" || !pms) return;
+    if ((activeTab !== "signoff" && activeTab !== "checks") || !pms) return;
     let active = true;
-    pairMappingApi.keyChecks(pms.set_id).then(findings => {
-      if (active) setKeyCheck({ mapping: pms, findings });
+    pairMappingApi.validation(pms.set_id).then(result => {
+      if (active) setKeyCheck({ mapping: pms, ...result });
     }).catch(error => {
       if (active) setKeyCheck({ mapping: pms, error: error.message });
     });
@@ -888,6 +892,9 @@ function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; p
   const validatedKeys = keyCheck?.mapping === pms ? keyCheck : undefined;
   const approvalBlockers = useMemo(() => {
     const findingsByPair = new Map<string, Map<string, ColumnRule>>();
+    const candidates = new Map((validatedKeys?.candidates ?? []).map(item => [
+      JSON.stringify([item.pair_id, item.target_column]), item.action,
+    ]));
     for (const { pair_id, column } of validatedKeys?.findings ?? []) {
       const findings = findingsByPair.get(pair_id) ?? new Map<string, ColumnRule>();
       findings.set(column.target_column, column);
@@ -901,10 +908,7 @@ function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; p
         const missing = !column.matched_source_column && !column.generation_keys?.length && !column.default_value;
         const required = !!findings?.has(column.target_column) || ((!column.target_nullable || column.target_primary_key) && missing);
         const category: "key" | "required" | "flagged" = column.target_primary_key ? "key" : required ? "required" : "flagged";
-        const bulkAction: BulkResolution | null = !missing ? null
-          : column.target_primary_key && integerCapacity(column.target_datatype) >= 32 ? "integer_keys"
-          : column.needs_review && column.target_nullable && !column.target_primary_key ? "dismiss_optional"
-          : null;
+        const bulkAction = candidates.get(JSON.stringify([pair.pair_id, column.target_column])) ?? null;
         return required || column.needs_review ? [{ pair, column, required, category, bulkAction }] : [];
       });
     });
@@ -949,8 +953,7 @@ function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; p
     }
     return counts;
   }, [approvalBlockers]);
-  const bulkDisabled = saving || finalizing || !validatedKeys?.findings ||
-    Object.values(columnEdits).some(edits => Object.keys(edits).length > 0);
+  const bulkDisabled = saving || finalizing || !validatedKeys?.findings || !!pendingPair;
   const applyBulkFix = async () => {
     if (!pms || !bulkReview || pms.updated_at !== bulkReview.version || finalized || bulkDisabled) return;
     setSaving(true);
@@ -960,6 +963,9 @@ function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; p
       toast.success(`Updated ${result.updated.toLocaleString()} fields in the draft.`);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Could not apply the bulk fix.");
+      const fresh = await pairMappingApi.get(pms.set_id).catch(() => null);
+      if (fresh) setPms(fresh);
+      else setKeyCheckRetry(value => value + 1);
     } finally {
       setBulkReview(null);
       setSaving(false);
@@ -1023,26 +1029,24 @@ function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; p
               </div>
             </div>
           </div>
-          <div className="flex shrink-0 items-center gap-2">
-            {activeTab === "tables" && <button type="button" onClick={() => void continueToSchemas()}
-              disabled={saving || analyzingPairs || (!finalized && !selectedPairs.length)} className="rounded-md bg-primary px-3 py-2 text-sm font-medium text-primary-foreground disabled:opacity-45">
-              Continue to Column Mapping <ArrowRight size={15} className="ml-1 inline" />
-            </button>}
-          </div>
         </header>
 
-          <nav aria-label="Schema mapping steps" className="flex max-w-full flex-wrap gap-2">
+          <nav aria-label="Schema mapping steps" className="flex max-w-full flex-wrap gap-1 rounded-xl bg-muted/60 p-1.5 shadow-sm">
             {schemaPage ? (tms.table_mapping_set_id &&
-              <Link to="/table-matching/$id" params={{ id: tms.table_mapping_set_id }} search={{ project_id: projectId }} className="studio-utility">1. Table Mapping</Link>
+              <Link to="/table-matching/$id" params={{ id: tms.table_mapping_set_id }} search={{ project_id: projectId }} className="rounded-lg px-3 py-2 text-sm font-medium text-muted-foreground hover:bg-background hover:text-foreground">Table Mapping</Link>
             ) : (
-              <span aria-current="step" className="bg-primary px-3 py-2 text-sm font-medium text-primary-foreground">1. Table Mapping</span>
+              <span aria-current="step" className="rounded-lg bg-card px-3 py-2 text-sm font-semibold text-primary shadow-sm">Table Mapping</span>
             )}
-            {([["columns", "2. Column Mapping"], ["transforms", "3. Transformations"], ["signoff", "4. Review and Approve"]] as const).map(([step, label]) => {
+            {([["columns", "Column Mapping"], ["transforms", "Transformations"], ["checks", "Validation"], ["signoff", "Review and Approve"]] as const).map(([step, label]) => {
               const current = activeTab === step;
               return (
-                <button key={step} type="button" disabled={!schemaPage} aria-current={current ? "step" : undefined}
-                  onClick={() => { if (step === "transforms") setColumnStatusFilter("ALL"); setActiveTab(step); }}
-                  className={`px-3 py-2 text-sm font-medium disabled:opacity-50 ${current ? "bg-primary text-primary-foreground" : "bg-muted text-foreground"}`}>
+                <button key={step} type="button" disabled={!schemaPage && (saving || analyzingPairs)} aria-current={current ? "step" : undefined}
+                  onClick={() => {
+                    if (!schemaPage) { void continueToSchemas(step); return; }
+                    if (step === "transforms") setColumnStatusFilter("ALL");
+                    setActiveTab(step);
+                  }}
+                  className={`rounded-lg px-3 py-2 text-sm font-medium disabled:opacity-40 ${current ? "bg-card text-primary shadow-sm" : "text-muted-foreground hover:bg-background hover:text-foreground"}`}>
                   {label}
                 </button>
               );
@@ -1429,25 +1433,13 @@ function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; p
           </section>
         )}
 
-        {activeTab === "signoff" && (
-          <div className="studio-panel mx-auto max-w-3xl space-y-5 p-4 sm:p-6">
-            <div>
-              <h2 className="text-base font-semibold text-foreground">
-                Human Review & Formal Sign-Off
-              </h2>
-              <p className="text-xs text-muted-foreground mt-1 leading-relaxed">
-                Finalizing locks the SHA-256 content hash of your table pairs
-                and column transformation rules for deterministic pipeline
-                execution.
-              </p>
-            </div>
-
-            {!validatedKeys && <p role="status" className="text-sm text-muted-foreground">Checking target primary keys…</p>}
-            {validatedKeys?.error && <p role="alert" className="text-sm text-destructive">{validatedKeys.error}{" "}<button type="button" className="underline" onClick={() => { setKeyCheck(undefined); setKeyCheckRetry(value => value + 1); }}>Retry check</button></p>}
-            {finalized && <div className="flex flex-wrap items-center gap-2">
-              <p className="text-sm text-muted-foreground">Reopen this mapping to edit it. Approve it again before starting a new migration.</p>
-              <button type="button" className="studio-utility" disabled={saving} onClick={() => void reopenMapping()}>Reopen for corrections</button>
-            </div>}
+        {activeTab === "checks" && (
+          <section className="studio-panel space-y-4 p-4 sm:p-6" aria-label="Mapping validation">
+            <h2 className="text-base font-semibold">Mapping validation</h2>
+            {!validatedKeys && <p role="status" className="text-sm text-muted-foreground">Checking destination keys and available fixes…</p>}
+            {validatedKeys?.error && <p role="alert" className="text-sm text-destructive">{validatedKeys.error} <button type="button" className="underline" onClick={() => { setKeyCheck(undefined); setKeyCheckRetry(value => value + 1); }}>Retry check</button></p>}
+            {validatedKeys?.findings && approvalBlockers.length === 0 && <p className="text-sm text-muted-foreground">No issues found. This mapping is ready for review.</p>}
+            {validatedKeys?.findings && approvalBlockers.length > 0 && !bulkCounts.integer_keys && !bulkCounts.dismiss_optional && <p className="text-sm text-muted-foreground">The remaining fields need individual mapping decisions. Use the field actions below.</p>}
             {approvalBlockers.length > 0 && (
               <section className="space-y-2 rounded-md bg-muted p-3 text-sm" aria-label="Approval blockers">
                 <h3 className="font-semibold">{approvalBlockers.length} columns need attention</h3>
@@ -1533,6 +1525,31 @@ function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; p
                 <ListPagination page={reviewPage} />
               </section>
             )}
+          </section>
+        )}
+
+        {activeTab === "signoff" && (
+          <div className="studio-panel mx-auto max-w-3xl space-y-5 p-4 sm:p-6">
+            <div>
+              <h2 className="text-base font-semibold text-foreground">
+                Human Review & Formal Sign-Off
+              </h2>
+              <p className="text-xs text-muted-foreground mt-1 leading-relaxed">
+                Finalizing locks the SHA-256 content hash of your table pairs
+                and column transformation rules for deterministic pipeline
+                execution.
+              </p>
+            </div>
+
+            {!validatedKeys && <p role="status" className="text-sm text-muted-foreground">Checking target primary keys…</p>}
+            {validatedKeys?.error && <p role="alert" className="text-sm text-destructive">{validatedKeys.error}{" "}<button type="button" className="underline" onClick={() => { setKeyCheck(undefined); setKeyCheckRetry(value => value + 1); }}>Retry check</button></p>}
+            {finalized && <div className="flex flex-wrap items-center gap-2">
+              <p className="text-sm text-muted-foreground">Reopen this mapping to edit it. Approve it again before starting a new migration.</p>
+              <button type="button" className="studio-utility" disabled={saving} onClick={() => void reopenMapping()}>Reopen for corrections</button>
+            </div>}
+            {approvalBlockers.length > 0 && <button type="button" className="studio-utility" onClick={() => setActiveTab("checks")}>
+              Open validation · {approvalBlockers.length} to review
+            </button>}
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div className="p-4 rounded-xl border border-border bg-muted space-y-1">
                 <div className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">

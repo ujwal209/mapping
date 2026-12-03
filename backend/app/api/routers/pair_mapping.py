@@ -226,6 +226,11 @@ def mapping_key_checks(set_id: str, auth: AuthContext = Depends(get_auth_context
     return pair_mapping_service.key_blockers(auth.tenant_id, _authorized_set(set_id, auth))
 
 
+@router.get("/pair-mapping-sets/{set_id}/validation")
+def mapping_validation(set_id: str, auth: AuthContext = Depends(get_auth_context)):
+    return pair_mapping_service.mapping_validation(auth.tenant_id, _authorized_set(set_id, auth))
+
+
 class BulkResolutionRequest(BaseModel):
     action: Literal["integer_keys", "dismiss_optional"]
     expected_updated_at: float

@@ -754,11 +754,13 @@ class PairMappingService:
         return self._save(tenant_id, draft, expected_updated_at=expected_updated_at)
 
     @staticmethod
-    def _bulk_resolution_action(column, has_source):
+    def _bulk_resolution_action(column, has_source, has_source_key):
         if column.matched_source_column or column.generation_keys:
             return None
         if column.target_primary_key and signed_integer_bits(column.target_datatype) >= 32 and has_source:
             return "integer_keys"
+        if column.target_primary_key and column.target_datatype.strip().lower() == "uuid" and has_source_key:
+            return "uuid_keys"
         if not column.default_value and column.needs_review and column.target_nullable and not column.target_primary_key:
             return "dismiss_optional"
         return None
@@ -770,9 +772,10 @@ class PairMappingService:
             block = pair.model_copy(deep=True)
             self._refresh_target_keys(tenant_id, block)
             source = store.get_dataset(tenant_id, block.source_dataset_id)
-            has_source = bool(_ds_columns(source))
+            source_fields = _ds_columns(source)
+            has_source_key = any(field["is_primary_key"] for field in source_fields)
             for column in block.columns:
-                action = self._bulk_resolution_action(column, has_source)
+                action = self._bulk_resolution_action(column, bool(source_fields), has_source_key)
                 if action:
                     candidates.append({"pair_id": block.pair_id, "target_column": column.target_column, "action": action})
         return {"findings": findings, "candidates": candidates}
@@ -786,13 +789,16 @@ class PairMappingService:
         updated = 0
         for block in mapping.pairs:
             self._refresh_target_keys(tenant_id, block)
-            has_source = action != "integer_keys" or bool(_ds_columns(store.get_dataset(tenant_id, block.source_dataset_id)))
+            source_fields = _ds_columns(store.get_dataset(tenant_id, block.source_dataset_id)) if action != "dismiss_optional" else []
+            has_source_key = any(field["is_primary_key"] for field in source_fields)
             adjustments = []
             for column in block.columns:
-                if self._bulk_resolution_action(column, has_source) != action:
+                if self._bulk_resolution_action(column, bool(source_fields), has_source_key) != action:
                     continue
                 if action == "integer_keys":
                     adjustments.append({"target_column": column.target_column, "matched_source_column": None, "transformation_rule": "generate_key_integer"})
+                elif action == "uuid_keys":
+                    adjustments.append({"target_column": column.target_column, "matched_source_column": None, "transformation_rule": "generate_key_uuid"})
                 else:
                     adjustments.append({"target_column": column.target_column, "matched_source_column": None, "transformation_rule": None})
             if adjustments:

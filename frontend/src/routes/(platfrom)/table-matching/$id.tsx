@@ -947,7 +947,7 @@ function UnifiedStudioInner({ setId, project, mode, review, step: requestedStep 
   };
 
   const bulkCounts = useMemo(() => {
-    const counts = { integer_keys: 0, dismiss_optional: 0 };
+    const counts = { integer_keys: 0, uuid_keys: 0, dismiss_optional: 0 };
     for (const { bulkAction } of approvalBlockers) {
       if (bulkAction) counts[bulkAction]++;
     }
@@ -1435,14 +1435,78 @@ function UnifiedStudioInner({ setId, project, mode, review, step: requestedStep 
 
         {activeTab === "checks" && (
           <section className="studio-panel space-y-4 p-4 sm:p-6" aria-label="Mapping validation">
-            <h2 className="text-base font-semibold">Mapping validation</h2>
+            <header className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 className="text-lg font-semibold tracking-tight">Mapping validation</h2>
+                <p className="mt-1 text-sm text-muted-foreground">Review missing values and flagged columns before approving the mapping.</p>
+              </div>
+              <button type="button" className="studio-utility" disabled={saving || !validatedKeys}
+                onClick={() => { setBulkReview(null); setKeyCheck(undefined); setKeyCheckRetry(value => value + 1); }}>Run checks again</button>
+            </header>
+            <dl className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+              {([["all", "Issues"], ["key", "Primary keys"], ["required", "Required values"], ["flagged", "Flagged"]] as const).map(([key, label]) => (
+                <div key={key} className="rounded-lg bg-muted/50 px-3 py-2.5">
+                  <dt className="text-xs text-muted-foreground">{label}</dt>
+                  <dd className="text-lg font-semibold tabular-nums">{validatedKeys?.findings ? groups[key].toLocaleString() : "—"}</dd>
+                </div>
+              ))}
+            </dl>
             {!validatedKeys && <p role="status" className="text-sm text-muted-foreground">Checking destination keys and available fixes…</p>}
-            {validatedKeys?.error && <p role="alert" className="text-sm text-destructive">{validatedKeys.error} <button type="button" className="underline" onClick={() => { setKeyCheck(undefined); setKeyCheckRetry(value => value + 1); }}>Retry check</button></p>}
-            {validatedKeys?.findings && approvalBlockers.length === 0 && <p className="text-sm text-muted-foreground">No issues found. This mapping is ready for review.</p>}
-            {validatedKeys?.findings && approvalBlockers.length > 0 && !bulkCounts.integer_keys && !bulkCounts.dismiss_optional && <p className="text-sm text-muted-foreground">The remaining fields need individual mapping decisions. Use the field actions below.</p>}
+            {validatedKeys?.error && <p role="alert" className="rounded-md bg-destructive/10 p-3 text-sm text-destructive">{validatedKeys.error}</p>}
+            <section className="space-y-3 rounded-xl bg-card p-4 shadow-sm ring-1 ring-foreground/5" aria-label="Bulk fixes">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-semibold">Bulk fixes</h3>
+                  <p className="mt-1 text-xs text-muted-foreground">Review and apply a fix to all eligible fields in this mapping.</p>
+                </div>
+                {finalized && <button type="button" className="studio-utility" disabled={saving} onClick={() => void reopenMapping()}>Reopen to apply fixes</button>}
+              </div>
+              {(() => {
+                const fixes = [
+                  { action: "integer_keys", label: "Generate integer IDs", detail: "Missing integer primary keys with usable source fields." },
+                  { action: "uuid_keys", label: "Generate UUIDs", detail: "Missing UUID primary keys with a discovered source primary key." },
+                  { action: "dismiss_optional", label: "Leave optional fields unmapped", detail: "Flagged nullable fields that have no mapping or fallback." },
+                ] as const;
+                const current = bulkReview && pms && bulkReview.version === pms.updated_at ? bulkReview : null;
+                return <>
+                  <div className="grid gap-2 md:grid-cols-3">
+                    {fixes.map(({ action, label, detail }) => (
+                      <button key={action} type="button" aria-pressed={current?.action === action}
+                        disabled={finalized || bulkDisabled || !bulkCounts[action]}
+                        className={`rounded-lg px-3 py-2.5 text-left shadow-sm disabled:cursor-default ${current?.action === action ? "bg-primary/10 ring-1 ring-primary" : "bg-muted/50 enabled:hover:bg-muted"}`}
+                        onClick={() => {
+                          if (!pms) return;
+                          setReviewGroup(action === "dismiss_optional" ? "flagged" : "key");
+                          setReviewSearch("");
+                          setBulkReview({ action, version: pms.updated_at, count: bulkCounts[action] });
+                        }}>
+                        <span className="flex flex-wrap items-center justify-between gap-1">
+                          <span className="text-sm font-medium">{label}</span>
+                          <span className="rounded bg-card px-1.5 py-0.5 text-xs tabular-nums">{validatedKeys?.findings ? `${bulkCounts[action].toLocaleString()} eligible` : "Checking"}</span>
+                        </span>
+                        <span className="mt-1 block text-xs text-muted-foreground">{detail}</span>
+                      </button>
+                    ))}
+                  </div>
+                  {current && <div role="status" className="flex flex-wrap items-center gap-2 rounded-lg bg-primary/5 p-3">
+                    <p className="min-w-0 flex-1 text-sm">
+                      Apply <strong>{fixes.find(fix => fix.action === current.action)?.label}</strong> to {current.count.toLocaleString()} fields?
+                      {current.action === "integer_keys" && " Review foreign-key mappings before migrating with generated IDs."}
+                      {current.action === "dismiss_optional" && " These values may be empty in the destination."}
+                    </p>
+                    <button type="button" className="rounded-md bg-primary px-3 py-2 text-sm font-medium text-primary-foreground disabled:opacity-40"
+                      disabled={bulkDisabled} onClick={() => void applyBulkFix()}>Apply bulk fix</button>
+                    <button type="button" className="studio-utility" disabled={saving} onClick={() => setBulkReview(null)}>Cancel</button>
+                  </div>}
+                </>;
+              })()}
+              {validatedKeys?.findings && !Object.values(bulkCounts).some(Boolean) && approvalBlockers.length > 0 &&
+                <p className="text-sm text-muted-foreground">No bulk fix matches the remaining fields. Open a finding below to choose its mapping.</p>}
+            </section>
+            {validatedKeys?.findings && approvalBlockers.length === 0 && <p className="rounded-lg bg-muted/40 p-3 text-sm">No issues found. This mapping is ready for review.</p>}
             {approvalBlockers.length > 0 && (
-              <section className="space-y-2 rounded-md bg-muted p-3 text-sm" aria-label="Approval blockers">
-                <h3 className="font-semibold">{approvalBlockers.length} columns need attention</h3>
+              <section className="space-y-3 rounded-xl bg-card p-4 text-sm shadow-sm ring-1 ring-foreground/5" aria-label="Validation findings">
+                <h3 className="font-semibold">Validation findings</h3>
                 <div className="flex flex-wrap gap-2" aria-label="Issue groups">
                   {([["all", "All"], ["key", "Primary keys"], ["required", "Required values"], ["flagged", "Flagged suggestions"]] as const).map(([group, label]) => (
                     <button key={group} type="button" aria-pressed={reviewGroup === group}
@@ -1450,36 +1514,12 @@ function UnifiedStudioInner({ setId, project, mode, review, step: requestedStep 
                       onClick={() => { setBulkReview(null); setReviewGroup(group); }}>{label} · {groups[group].toLocaleString()}</button>
                   ))}
                 </div>
-                {!finalized && pms && (
-                  <div className="flex flex-wrap items-center gap-2">
-                    {bulkReview && bulkReview.version === pms.updated_at ? <>
-                      <p role="status" className="basis-full">
-                        {bulkReview.action === "integer_keys"
-                          ? `Generate IDs for ${bulkReview.count.toLocaleString()} eligible fields across this mapping. Migration requires Append, and related foreign keys need their own mappings.`
-                          : `Leave ${bulkReview.count.toLocaleString()} flagged optional fields unmapped across this mapping. These fields may be empty in the target.`}
-                        {" "}Approval remains a separate step.
-                      </p>
-                      <button type="button" className="studio-utility" disabled={bulkDisabled} onClick={() => void applyBulkFix()}>Confirm bulk fix</button>
-                      <button type="button" className="studio-utility" disabled={saving} onClick={() => setBulkReview(null)}>Cancel</button>
-                    </> : ([
-                      ["integer_keys", "Review generated integer IDs"],
-                      ["dismiss_optional", "Review leaving optional fields unmapped"],
-                    ] as const).map(([action, label]) => bulkCounts[action] > 0 && (
-                      <button key={action} type="button" className="studio-utility" disabled={bulkDisabled}
-                        onClick={() => {
-                          setReviewGroup(action === "integer_keys" ? "key" : "flagged");
-                          setReviewSearch("");
-                          setBulkReview({ action, version: pms.updated_at, count: bulkCounts[action] });
-                        }}>{label} · {bulkCounts[action].toLocaleString()}</button>
-                    ))}
-                  </div>
-                )}
                 <input className="w-full max-w-sm rounded-md bg-background px-3 py-2" aria-label="Search approval issues"
                   placeholder="Search table or column" value={reviewSearch} onChange={event => setReviewSearch(event.target.value)} />
                 {!reviewPage.items.length && <p className="text-muted-foreground">No issues match this view.</p>}
-                <ul className="space-y-1">
+                <ul className="divide-y divide-muted">
                   {reviewPage.items.map(({ pair, column, required }) => (
-                    <li key={JSON.stringify([pair.pair_id, column.rule_id])} className="flex flex-wrap items-center justify-between gap-2 py-1">
+                    <li key={JSON.stringify([pair.pair_id, column.rule_id])} className="flex flex-wrap items-center gap-2 py-2.5">
                       <button type="button" className="text-left text-primary hover:underline" onClick={() => {
                         const index = schemaPairs.findIndex(item => tablePairKey(item) === tablePairKey(pair));
                         if (index < 0) return;

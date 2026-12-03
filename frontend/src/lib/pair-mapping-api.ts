@@ -77,7 +77,7 @@ export interface PairMappingSet {
   updated_at: number
 }
 
-export type BulkResolution = "integer_keys" | "dismiss_optional"
+export type BulkResolution = "integer_keys" | "uuid_keys" | "dismiss_optional"
 export interface MappingValidation {
   findings: { pair_id: string; column: ColumnRule }[]
   candidates: { pair_id: string; target_column: string; action: BulkResolution }[]

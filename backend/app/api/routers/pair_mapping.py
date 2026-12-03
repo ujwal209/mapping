@@ -232,7 +232,7 @@ def mapping_validation(set_id: str, auth: AuthContext = Depends(get_auth_context
 
 
 class BulkResolutionRequest(BaseModel):
-    action: Literal["integer_keys", "dismiss_optional"]
+    action: Literal["integer_keys", "uuid_keys", "dismiss_optional"]
     expected_updated_at: float
     expected_count: int = Field(gt=0)
 

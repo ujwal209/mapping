@@ -28,6 +28,27 @@ def test_bulk_clear_masking_updates_only_selected_pairs(monkeypatch):
         service.clear_pair_masking("tenant", draft, ["vendors"], draft.updated_at - 1)
 
 
+def test_bulk_uuid_generation_requires_source_primary_key(monkeypatch):
+    service = mapping.PairMappingService()
+    draft = PairMappingSet(pairs=[
+        PairBlock(pair_id=name, source_table=name, target_table=name, source_dataset_id=name, columns=[
+            ColumnRule(target_column="id", target_datatype="uuid", target_primary_key=True),
+        ])
+        for name in ("with_key", "without_key")
+    ])
+    monkeypatch.setattr(mapping.store, "get_dataset", lambda _, ident: ident)
+    monkeypatch.setattr(mapping, "_ds_columns", lambda ident: [
+        {"name": "source_id", "datatype": "integer", "is_primary_key": ident == "with_key"},
+    ] if ident else [])
+    monkeypatch.setattr(service, "_refresh_target_keys", lambda *_: None)
+    monkeypatch.setattr(service, "_save", lambda *_, **__: None)
+    preview = service.mapping_validation("tenant", draft)
+    assert preview["candidates"] == [{"pair_id": "with_key", "target_column": "id", "action": "uuid_keys"}]
+    applied = service.apply_bulk_resolution("tenant", draft, "uuid_keys", draft.updated_at, 1, "reviewer")
+    assert applied["mapping"].pairs[0].columns[0].generation_keys == ["source_id"]
+    assert not applied["mapping"].pairs[1].columns[0].generation_keys
+
+
 def test_finalization_checks_keys_added_to_target_metadata(monkeypatch):
     service = mapping.PairMappingService()
     pair = PairBlock(pair_id="pair", source_table="source", target_table="mara", target_dataset_id="target")

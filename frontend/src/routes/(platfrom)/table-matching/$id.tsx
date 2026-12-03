@@ -11,7 +11,6 @@ import {
   ArrowLeft,
   ArrowRight,
   RefreshCw,
-  Save,
   Plus,
   Search,
   LoaderCircle,
@@ -220,6 +219,7 @@ function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; p
         if (Number.isInteger(saved.pairIndex) && saved.pairIndex >= 0) setSelectedPairIndex(saved.pairIndex);
         if (typeof saved.search === "string") setColumnSearch(saved.search);
         if (saved.edits && typeof saved.edits === "object") setColumnEdits(saved.edits);
+        if (saved.masking && typeof saved.masking === "object") setMaskingRequirements(saved.masking);
       }
     } catch { /* Storage can be disabled. */ }
     setRestoredProgress(true);
@@ -228,9 +228,9 @@ function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; p
   useEffect(() => {
     if (!restoredProgress || !schemaPage || loading) return;
     try {
-      sessionStorage.setItem(progressKey, JSON.stringify({ step: activeTab, pairIndex: selectedPairIndex, search: columnSearch, edits: finalized ? {} : columnEdits }));
+      sessionStorage.setItem(progressKey, JSON.stringify({ step: activeTab, pairIndex: selectedPairIndex, search: columnSearch, edits: finalized ? {} : columnEdits, masking: finalized ? {} : maskingRequirements }));
     } catch { /* Storage can be disabled. */ }
-  }, [restoredProgress, schemaPage, loading, progressKey, activeTab, selectedPairIndex, columnSearch, columnEdits, finalized]);
+  }, [restoredProgress, schemaPage, loading, progressKey, activeTab, selectedPairIndex, columnSearch, columnEdits, maskingRequirements, finalized]);
 
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -722,51 +722,80 @@ function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; p
     }
   };
 
-  const saveCurrentPairColumns = async () => {
-    if (!pms || !currentPairBlock) return;
-    const pairId = currentPairBlock.pair_id;
-    const pairEdits = columnEdits[pairId] ?? {};
+  const [autosaveError, setAutosaveError] = useState("");
+  const saveInFlight = useRef(false);
+  const pendingPair = pms?.pairs.find(pair =>
+    maskingRequirements[pair.pair_id] !== undefined || Object.keys(columnEdits[pair.pair_id] ?? {}).length > 0);
+  const savePairEdits = useCallback(async (pair: PairBlock) => {
+    if (!pms || finalized || saveInFlight.current) return;
+    const pairId = pair.pair_id;
+    const edits = columnEdits[pairId];
     const requiresMasking = maskingRequirements[pairId];
-    if (Object.keys(pairEdits).length === 0 && requiresMasking === undefined) {
-      toast.info("No column modifications to save for this table.");
-      return;
-    }
-
+    saveInFlight.current = true;
     setSaving(true);
-    const adjustments = Object.entries(pairEdits).map(([ruleId, patch]) => {
-      const orig = currentPairBlock.columns.find((c) => c.rule_id === ruleId);
-      return {
-        target_column: patch.target_column || orig?.target_column || "",
-        matched_source_column: patch.matched_source_column,
-        additional_source_columns: patch.additional_source_columns,
-        transformation_rule: patch.transformation_rule,
-        default_value: patch.default_value ?? undefined,
-        confidence_score: patch.confidence_score,
-      };
-    });
-
+    setAutosaveError("");
     try {
+      const byRule = new Map(pair.columns.map(column => [column.rule_id, column]));
       const updated = await pairMappingApi.reviewPair(pms.set_id, pairId, {
-        adjustments,
+        adjustments: Object.entries(edits ?? {}).flatMap(([ruleId, patch]) => {
+          const original = byRule.get(ruleId);
+          return original ? [{
+            target_column: patch.target_column || original.target_column,
+            matched_source_column: patch.matched_source_column,
+            additional_source_columns: patch.additional_source_columns,
+            transformation_rule: patch.transformation_rule,
+            default_value: patch.default_value ?? undefined,
+            confidence_score: patch.confidence_score,
+          }] : [];
+        }),
         requires_masking: requiresMasking,
         actor: reviewerName,
-        comments: "Reviewed in Mapping Studio",
+        comments: "Autosaved in Mapping Studio",
       });
-      setPms(updated);
-      setMaskingRequirements(prev => {
-        const next = { ...prev };
+      setPms(current => current?.set_id === updated.set_id ? updated : current);
+      setMaskingRequirements(current => {
+        if (current[pairId] !== requiresMasking) return current;
+        const next = { ...current };
         delete next[pairId];
         return next;
       });
-      setColumnEdits((prev) => {
-        const next = { ...prev };
-        delete next[pairId];
+      setColumnEdits(current => {
+        const remaining = { ...current[pairId] };
+        for (const [id, sent] of Object.entries(edits ?? {})) {
+          if (remaining[id] === sent) delete remaining[id];
+        }
+        const next = { ...current };
+        if (Object.keys(remaining).length) next[pairId] = remaining;
+        else delete next[pairId];
         return next;
       });
-      toast.success(`Saved column rules for ${currentPairBlock.target_table}`);
-    } catch (e: any) {
-      toast.error(e?.message || "Failed to save column rules");
+    } catch (error) {
+      setAutosaveError(error instanceof Error ? error.message : "Could not save the mapping changes.");
     } finally {
+      saveInFlight.current = false;
+      setSaving(false);
+    }
+  }, [pms, finalized, columnEdits, maskingRequirements, reviewerName]);
+
+  useEffect(() => {
+    if (!pendingPair || !restoredProgress || autosaveError || saving || loading || finalized || finalizing || runningAiAll || runningAiPairId) return;
+    const timer = window.setTimeout(() => void savePairEdits(pendingPair), 400);
+    return () => window.clearTimeout(timer);
+  }, [pendingPair, restoredProgress, autosaveError, saving, loading, finalized, finalizing, runningAiAll, runningAiPairId, savePairEdits]);
+
+  const clearSelectedMasking = async () => {
+    if (!pms || !selectedSchemaPairs.size || pendingPair || saving || finalized || saveInFlight.current) return;
+    if (!window.confirm(`Turn off masking for ${selectedSchemaPairs.size} selected table pairs? Their values will be visible in future migrations.`)) return;
+    saveInFlight.current = true;
+    setSaving(true);
+    try {
+      const updated = await pairMappingApi.clearMasking(pms.set_id, [...selectedSchemaPairs], pms.updated_at);
+      setPms(updated);
+      toast.success("Masking turned off for the selected table pairs.");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Could not turn off masking.");
+    } finally {
+      saveInFlight.current = false;
       setSaving(false);
     }
   };
@@ -831,12 +860,7 @@ function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; p
   const handleFinalizeAndApproveAll = async () => {
     if (!pms || !tms) return;
     if (approvalBlockers.length) return;
-    if (Object.keys(maskingRequirements).length || Object.values(columnEdits).some(edits =>
-      Object.values(edits).some(edit => edit.transformation_rule !== undefined),
-    )) {
-      toast.error("Save your masking and transformation changes before approving this mapping.");
-      return;
-    }
+    if (pendingPair || saving || saveInFlight.current) return;
     setFinalizing(true);
     try {
       const finalizedSet = await pairMappingApi.finalize(pms.set_id, {
@@ -1053,6 +1077,10 @@ function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; p
             })}
           </nav>
 
+        {autosaveError && !finalized && <div role="alert" className="mb-3 flex flex-wrap items-center gap-2 rounded-md bg-destructive/10 p-3 text-sm text-destructive">
+          {autosaveError}
+          <button type="button" className="underline" disabled={saving} onClick={() => setAutosaveError("")}>Retry autosave</button>
+        </div>}
         {activeTab === "columns" && (
           <div className="space-y-3">
             <details className="rounded-md bg-muted/50 px-3 py-2">
@@ -1080,6 +1108,9 @@ function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; p
                 {runningAiAll ? `Analyzed ${mappingProgress} of ${selectedSchemaPairs.size} tables` : "Use AI on selected tables"}
               </button>}
               <ListPagination page={schemaTablePage} />
+              {!finalized && <button type="button" className="studio-utility ml-2"
+                disabled={!selectedSchemaPairs.size || !!pendingPair || saving || runningAiAll || !!runningAiPairId}
+                onClick={() => void clearSelectedMasking()}>Turn off masking for selected tables</button>}
             </details>
             <div className="space-y-2">
               <div className="flex flex-wrap items-center gap-2">
@@ -1092,9 +1123,7 @@ function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; p
                     return effective.matched_source_column || effective.transformation_rule?.startsWith("generate_key_");
                   }).length} of {currentPairBlock.columns.length} mapped in this pair
                 </span>}
-                {!finalized && currentPairBlock && <button type="button" className="studio-utility"
-                  onClick={() => void saveCurrentPairColumns()} disabled={saving || runningAiAll || !!runningAiPairId ||
-                    !Object.keys(columnEdits[currentPairBlock.pair_id] ?? {}).length}>Save columns</button>}
+                {!finalized && <span role="status" className="text-xs text-muted-foreground">{autosaveError ? "Autosave failed" : pendingPair || saving ? "Saving changes…" : "Changes saved"}</span>}
               </div>
               {currentPairBlock && (() => {
                 const pair = currentPairBlock;
@@ -1136,9 +1165,7 @@ function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; p
                           handleEditColumn(column.rule_id, { transformation_rule: column.matched_source_column ? "direct_cast" : null });
                         }
                       }}>Turn off all masking</button>
-                      <button type="button" className="studio-utility" disabled={busy || (required && !masks.length) ||
-                        (maskingRequirements[pair.pair_id] === undefined && !Object.keys(columnEdits[pair.pair_id] ?? {}).length)}
-                        onClick={() => void saveCurrentPairColumns()}>Save masking</button>
+
                     </div>}
                   </div>
                 </details>;
@@ -1279,10 +1306,7 @@ function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; p
                 <p className="text-sm text-muted-foreground">Choose how each mapped column is transformed during migration.</p>
                 <Link to="/transformations/new" className="mt-2 inline-block text-sm font-medium text-primary hover:underline">Create a reusable function</Link>
               </div>
-              <button type="button" onClick={saveCurrentPairColumns} disabled={saving || finalized || !currentPairBlock || !Object.keys(columnEdits[currentPairBlock.pair_id] ?? {}).length}
-                className="inline-flex items-center gap-2 rounded-md bg-primary px-3 py-2 text-sm font-medium text-primary-foreground disabled:opacity-50">
-                <Save size={15} /> {saving ? "Saving…" : "Save transformations"}
-              </button>
+              {!finalized && <span role="status" className="text-xs text-muted-foreground">{autosaveError ? "Autosave failed" : pendingPair || saving ? "Saving changes…" : "Changes saved"}</span>}
             </div>
             <div className="grid gap-3 sm:grid-cols-2">
               <TablePairCustomDropdown pairs={schemaPairs} selectedIndex={selectedPairIndex} onSelect={setSelectedPairIndex} />
@@ -1588,7 +1612,7 @@ function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; p
                 <button
                   type="button"
                   onClick={handleFinalizeAndApproveAll}
-                  disabled={saving || finalizing || finalized || !validatedKeys?.findings || approvalBlockers.length > 0 || Object.values(columnEdits).some((edits) => Object.keys(edits).length > 0)}
+                  disabled={saving || finalizing || finalized || !validatedKeys?.findings || approvalBlockers.length > 0 || !!pendingPair}
                   className="inline-flex items-center justify-center gap-1.5 h-9 px-4 rounded-lg bg-primary hover:bg-[#0059b3] text-white text-xs font-medium transition disabled:opacity-40"
                 >
                   {finalizing ? (

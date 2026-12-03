@@ -728,6 +728,24 @@ class PairMappingService:
             "targets": [item["target_column"] for item in adjustments if item.get("target_column") in by_target],
         }
 
+    def clear_pair_masking(self, tenant_id, mapping, pair_ids, expected_updated_at):
+        if mapping.status != SetStatus.DRAFT or mapping.updated_at != expected_updated_at:
+            raise ValueError("The draft changed. Reload it before turning off masking.")
+        ids = set(pair_ids)
+        if not ids or ids - {pair.pair_id for pair in mapping.pairs}:
+            raise ValueError("Select table pairs from this mapping set.")
+        draft = mapping.model_copy(deep=True)
+        for pair in draft.pairs:
+            if pair.pair_id not in ids:
+                continue
+            pair.requires_masking = False
+            for column in pair.columns:
+                if column.transformation_rule == "mask":
+                    column.transformation_rule = "direct_cast" if column.matched_source_column else None
+                    column.status = ColumnStatus.MANUAL_OVERRIDE
+        draft.updated_at = time.time()
+        return self._save(tenant_id, draft, expected_updated_at=expected_updated_at)
+
     def apply_bulk_resolution(
         self, tenant_id: str, mapping: PairMappingSet, action: str, expected_updated_at: float, expected_count: int, actor: str,
     ) -> dict:

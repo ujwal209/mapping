@@ -7,6 +7,27 @@ from app.models.pair_mapping import ColumnRule, PairBlock, PairMappingSet
 from app.services import pair_mapping_service as mapping
 
 
+def test_bulk_clear_masking_updates_only_selected_pairs(monkeypatch):
+    service = mapping.PairMappingService()
+    draft = PairMappingSet(pairs=[
+        PairBlock(pair_id=name, source_table=name, target_table=name, requires_masking=True, columns=[
+            ColumnRule(target_column="email", matched_source_column="email", transformation_rule="mask"),
+            ColumnRule(target_column="label", transformation_rule="concat"),
+        ])
+        for name in ("vendors", "customers")
+    ])
+    calls = []
+    monkeypatch.setattr(service, "_save", lambda tenant, item, **options: calls.append(options) or item)
+    result = service.clear_pair_masking("tenant", draft, ["vendors"], draft.updated_at)
+    assert not result.pairs[0].requires_masking
+    assert [col.transformation_rule for col in result.pairs[0].columns] == ["direct_cast", "concat"]
+    assert result.pairs[1] == draft.pairs[1]
+    assert draft.pairs[0].requires_masking
+    assert calls == [{"expected_updated_at": draft.updated_at}]
+    with pytest.raises(ValueError, match="draft changed"):
+        service.clear_pair_masking("tenant", draft, ["vendors"], draft.updated_at - 1)
+
+
 def test_finalization_checks_keys_added_to_target_metadata(monkeypatch):
     service = mapping.PairMappingService()
     pair = PairBlock(pair_id="pair", source_table="source", target_table="mara", target_dataset_id="target")

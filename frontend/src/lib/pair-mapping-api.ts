@@ -87,6 +87,11 @@ export const pairMappingApi = {
     }),
   keyChecks: (setId: string) => req<{ pair_id: string; column: ColumnRule }[]>(`/pair-mapping-sets/${encodeURIComponent(setId)}/key-checks`),
   reopen: (setId: string) => req<PairMappingSet>(`/pair-mapping-sets/${encodeURIComponent(setId)}/reopen`, { method: 'POST' }),
+  clearMasking: (setId: string, pairIds: string[], expectedUpdatedAt: number) => req<PairMappingSet>(
+    `/pair-mapping-sets/${encodeURIComponent(setId)}/clear-masking`, {
+      method: 'POST', body: JSON.stringify({ pair_ids: pairIds, expected_updated_at: expectedUpdatedAt }),
+    },
+  ),
   createFromTableSet: (
     projectId: string,
     body: {

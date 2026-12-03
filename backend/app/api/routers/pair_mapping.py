@@ -242,6 +242,22 @@ def resolve_mapping_columns(set_id: str, req: BulkResolutionRequest, auth: AuthC
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
+class ClearPairMaskingRequest(BaseModel):
+    pair_ids: List[str] = Field(min_length=1)
+    expected_updated_at: float
+
+
+@router.post("/pair-mapping-sets/{set_id}/clear-masking", response_model=PairMappingSet)
+def clear_pair_masking(set_id: str, req: ClearPairMaskingRequest, auth: AuthContext = Depends(get_auth_context)):
+    mapping = _authorized_set(set_id, auth)
+    try:
+        return pair_mapping_service.clear_pair_masking(
+            auth.tenant_id, mapping, req.pair_ids, req.expected_updated_at,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 @router.post("/pair-mapping-sets/{set_id}/reopen", response_model=PairMappingSet)
 def reopen_mapping(set_id: str, auth: AuthContext = Depends(get_auth_context)):
     mapping = _authorized_set(set_id, auth)

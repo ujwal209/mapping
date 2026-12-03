@@ -376,7 +376,7 @@ function NewMigrationPage() {
               No approved column mappings available
             </h3>
             <p className="text-xs text-muted-foreground max-w-sm mx-auto">
-              Before creating a migration, you must generate and approve table-pair mappings for this project.
+              Approve a schema mapping for this project before creating a migration.
             </p>
             <div className="pt-2">
               <button
@@ -714,14 +714,19 @@ function NewMigrationPage() {
               </ul>
               {currentPreflight?.report?.findings.length && selectedSet ? <Link to="/schema-mapping/$id" params={{ id: selectedSet.set_id }} search={{ project_id: projectId, review: true }} className="studio-utility">Review and fix column mapping</Link> : null}
             </section>}
-            {recommendedOrder.length > 0 && <MigrationLoadOrder
+            {recommendedOrder.length > 0 ? <MigrationLoadOrder
               key={orderScope}
               order={loadOrder}
               recommended={recommendedOrder}
               violations={violations}
               onChange={order => setCustomOrder({ scope: orderScope, order })}
               reset={() => setCustomOrder(undefined)}
-            />}
+            /> : preflightPayload && <section className="studio-panel space-y-2 p-4" aria-label="Table load order">
+              <h2 className="font-semibold">Table load order</h2>
+              <p className="text-sm text-muted-foreground">{!currentPreflight
+                ? 'Checking destination dependencies…'
+                : 'The order could not be verified. Resolve the preflight findings to see which tables must load first.'}</p>
+            </section>}
             {error && (
               <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 text-xs flex items-center gap-2">
                 <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-rose-600" />

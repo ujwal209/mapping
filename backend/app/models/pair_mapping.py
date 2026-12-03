@@ -110,6 +110,7 @@ class PairMappingSet(BaseModel):
 class CreateSetFromTableSetRequest(BaseModel):
     table_mapping_set_id: str
     approved_only: bool = False
+    selected_pairs: Optional[List[tuple[str, str]]] = None
     sync_set_id: Optional[str] = None
     ontology_version_id: Optional[str] = None
     name: Optional[str] = None

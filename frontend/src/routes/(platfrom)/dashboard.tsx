@@ -21,7 +21,7 @@ const date = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric'
 const steps = [
   { to: '/connectors', label: 'Connect systems', description: 'Browse source and target schemas.', icon: Database },
   { to: '/ontology', label: 'Model the domain', description: 'Build an ontology for mapping context.', icon: GitBranch },
-  { to: '/schema-mapping', label: 'Review schema mappings', description: 'Approve table pairs, columns, and transformations.', icon: Workflow },
+  { to: '/schema-mapping', label: 'Review schema mappings', description: 'Select tables and review column mappings and transformations.', icon: Workflow },
   { to: '/migrations', label: 'Run and validate', description: 'Review writes, quality checks, and exceptions.', icon: Rocket },
 ] as const
 

@@ -75,6 +75,7 @@ def create_set(
             version_tag=req.version_tag,
             created_by=auth.user_id,
             approved_only=req.approved_only,
+            selected_pairs=req.selected_pairs,
             sync_set_id=req.sync_set_id,
         )
     except ValueError as e:

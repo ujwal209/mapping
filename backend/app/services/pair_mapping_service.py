@@ -286,6 +286,7 @@ class PairMappingService:
         created_by: Optional[str] = None,
         approved_only: bool = False,
         sync_set_id: Optional[str] = None,
+        selected_pairs: Optional[List[tuple[str, str]]] = None,
     ) -> PairMappingSet:
         tms = store.get_table_mapping_set(tenant_id, table_mapping_set_id)
         if not tms or tms.project_id != project_id:
@@ -297,10 +298,15 @@ class PairMappingService:
                 raise ValueError("Ontology not found in this project")
 
         raw_pairs = [pair for pair in (tms.pairs or []) if not approved_only or pair.get("match_status") == "APPROVED"]
+        if selected_pairs is not None:
+            requested = set(selected_pairs)
+            raw_pairs = [pair for pair in (tms.pairs or []) if (pair.get("source_table"), pair.get("target_table")) in requested]
+            if not requested or requested != {(pair.get("source_table"), pair.get("target_table")) for pair in raw_pairs}:
+                raise ValueError("Select existing table pairs from this set before continuing")
         if not raw_pairs:
             raise ValueError("Approve at least one table pair to continue" if approved_only else "Table mapping set has no pairs")
-        if approved_only and len({pair.get("target_table") for pair in raw_pairs}) != len(raw_pairs):
-            raise ValueError("Choose one approved source for each target table before continuing")
+        if (approved_only or selected_pairs is not None) and len({pair.get("target_table") for pair in raw_pairs}) != len(raw_pairs):
+            raise ValueError("Choose one source for each target table before continuing")
 
         src_datasets = store.list_datasets(tenant_id, system_id=tms.source_system_id) or []
         tgt_datasets = store.list_datasets(tenant_id, system_id=tms.target_system_id) or []
@@ -372,8 +378,8 @@ class PairMappingService:
                 columns=columns,
             ))
 
-        if approved_only and len(blocks) != len(raw_pairs):
-            raise ValueError("Discover schemas for every approved table before continuing")
+        if (approved_only or selected_pairs is not None) and len(blocks) != len(raw_pairs):
+            raise ValueError("Discover schemas for every selected table before continuing")
         if sync_set_id:
             existing = self.get_set(tenant_id, sync_set_id)
             if (not existing or existing.status != SetStatus.DRAFT or existing.project_id != project_id
@@ -384,7 +390,8 @@ class PairMappingService:
             existing.pairs = [by_pair.get(block.pair_id, block) for block in blocks]
             existing.approved_tables_only = approved_only
             for saved, incoming in zip(existing.pairs, blocks):
-                saved.requires_masking = incoming.requires_masking
+                if selected_pairs is None:
+                    saved.requires_masking = incoming.requires_masking
                 saved.depends_on = incoming.depends_on
             existing.updated_at = time.time()
             return self._save(tenant_id, existing, expected_updated_at=previous_update)

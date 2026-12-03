@@ -56,6 +56,25 @@ def test_masking_preflight_and_draft_start_block_before_worker(monkeypatch):
     assert draft.state == "DRAFT"
 
 
+def test_preflight_keeps_dependency_order_when_masking_blocks_start(monkeypatch):
+    from app.api.routers import migrations
+
+    mapping = PairMappingSet(project_id="project", status=SetStatus.APPROVED)
+    configs = [
+        TableLoadConfig(source_table="child", target_table="child", depends_on=["parent"], requires_masking=True),
+        TableLoadConfig(source_table="parent", target_table="parent"),
+    ]
+    monkeypatch.setattr(migrations.project_service, "require_workspace", lambda *_: None)
+    monkeypatch.setattr(migrations.pair_mapping_service, "get_set", lambda *_: mapping)
+    monkeypatch.setattr(migrations.migration_service, "_build_table_configs", lambda *_, **__: configs)
+    req = migrations.CreateRunRequest(project_id="project", pair_mapping_set_id=mapping.set_id)
+    auth = SimpleNamespace(tenant_id="tenant", user_id="user", email=None)
+    response = migrations.preview_migration_preflight(req, auth)
+    assert not response["ready"]
+    assert response["findings"][0]["code"] == "MASKING_COLUMNS_REQUIRED"
+    assert response["load_order"] == [{"table": "parent", "parents": []}, {"table": "child", "parents": ["parent"]}]
+
+
 @pytest.mark.parametrize("mode", ["STANDARD", "REHEARSAL", "DUPLICATE", "SUPABASE_IDENTITY"])
 def test_full_migration_stages_all_batches_and_records_evidence(monkeypatch, tmp_path, mode):
     rows = [{"id": i, "first": f"First{i}", "last": "Example", "amount": i * 10} for i in range(1, 8)]

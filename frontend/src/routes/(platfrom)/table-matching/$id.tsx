@@ -317,6 +317,7 @@ function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; p
           depends_on: p.depends_on || [],
         }));
         setTablePairs(pairsCopy);
+        setSelectedTableKeys(new Set((loadedPms?.pairs ?? pairsCopy.filter(pair => pair.match_status === "APPROVED")).map(tablePairKey)));
       }
 
       if (loadedPms) {
@@ -434,9 +435,7 @@ function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; p
 
   const stats = useMemo(() => {
     const totalTables = tablePairs.length;
-    const approvedTables = tablePairs.filter(
-      (p) => p.match_status === "APPROVED"
-    ).length;
+    const selectedTableCount = tablePairs.filter(pair => selectedTableKeys.has(tablePairKey(pair))).length;
 
     let totalCols = 0;
     let mappedCols = 0;
@@ -452,20 +451,18 @@ function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; p
 
     return {
       totalTables,
-      approvedTables,
+      selectedTableCount,
       suggestedCols: tablePairs.reduce((count, pair) => count + (pair.match_status === "REJECTED" ? 0 : pair.matched_columns_count ?? pair.matched_columns?.length ?? 0), 0),
       totalCols,
       mappedCols,
       colPct: totalCols > 0 ? Math.round((mappedCols / totalCols) * 100) : 0,
     };
-  }, [tablePairs, pms, columnEdits]);
+  }, [tablePairs, pms, columnEdits, selectedTableKeys]);
 
   const filteredTablePairs = tablePairs.map((pair, index) => ({ pair, index })).filter(({ pair }) => {
     const text = `${pair.source_table} ${pair.target_table}`.toLowerCase();
     return text.includes(tableQuery.trim().toLowerCase()) &&
-      (tableFilter === "ALL" || (tableFilter === "PENDING"
-        ? !["APPROVED", "REJECTED"].includes(pair.match_status)
-        : pair.match_status === tableFilter));
+      (tableFilter === "ALL" || selectedTableKeys.has(tablePairKey(pair)) === (tableFilter === "SELECTED"));
   });
   const schemaPairChoices = (pms?.pairs ?? []).filter(pair =>
     `${pair.source_table} ${pair.target_table}`.toLowerCase().includes(schemaTableQuery.trim().toLowerCase()));
@@ -572,27 +569,6 @@ function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; p
     });
   };
 
-  const handleToggleTableApproval = (index: number) => {
-    setTablePairs((prev) => {
-      const next = [...prev];
-      const curr = next[index];
-      const isApproved = curr.match_status === "APPROVED";
-      next[index] = {
-        ...curr,
-        match_status: isApproved ? "PENDING_REVIEW" : "APPROVED",
-      };
-      return next;
-    });
-  };
-
-  const handleRejectTable = (index: number) => {
-    setTablePairs((prev) => {
-      const next = [...prev];
-      next[index] = { ...next[index], match_status: "REJECTED" };
-      return next;
-    });
-    toast.info("Table pair marked as rejected.");
-  };
 
   const handleEditColumn = (ruleId: string, patch: Partial<ColumnRule>) => {
     if (!currentPairBlock) return;
@@ -693,13 +669,12 @@ function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; p
   const continueToSchemas = async () => {
     if (!tms) return;
     if (finalized && pms) { void openSchema(pms.set_id); return; }
-    const approved = tablePairs.filter((pair) => pair.match_status === "APPROVED");
-    if (!approved.length) {
-      toast.error("Approve at least one table pair to continue.");
+    if (!selectedPairs.length) {
+      toast.error("Select at least one table pair to continue.");
       return;
     }
-    if (new Set(approved.map(pair => pair.target_table)).size !== approved.length) {
-      toast.error("Choose one approved source for each target table before continuing.");
+    if (new Set(selectedPairs.map(pair => pair.target_table)).size !== selectedPairs.length) {
+      toast.error("Choose one source for each target table before continuing.");
       return;
     }
     if (!(await saveTablePairs())) return;
@@ -707,7 +682,7 @@ function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; p
     try {
       const draft = await pairMappingApi.createFromTableSet(projectId, {
         table_mapping_set_id: tms.table_mapping_set_id,
-        approved_only: true,
+        selected_pairs: selectedPairs.map(pair => [pair.source_table, pair.target_table]),
         sync_set_id: pms?.set_id,
         name: tms.name || "Column Mapping Set",
         version_tag: tms.version_tag || "1.0.0",
@@ -995,13 +970,10 @@ function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; p
     return <WorkspaceLoading label={`Loading ${heading.toLowerCase()}…`} />;
   }
 
-  const approvedPairKeys = new Set(tablePairs.filter(pair => pair.match_status === "APPROVED").map(tablePairKey));
-  const readyForSchema = !!pms && (pms.status === "APPROVED" || !pms.approved_tables_only || !tms?.table_mapping_set_id || (pms.pairs.length === approvedPairKeys.size &&
-    pms.pairs.every(pair => approvedPairKeys.has(tablePairKey(pair)))));
-  if (schemaPage && !error && tms && !readyForSchema) {
+  if (schemaPage && !error && tms && !pms) {
     return <section className="rounded-lg bg-card p-6 shadow-sm">
       <h1 className="text-xl font-semibold">Start with Table Mapping</h1>
-      <p className="my-3 text-sm text-muted-foreground">Approve table pairs to open this schema mapping.</p>
+      <p className="my-3 text-sm text-muted-foreground">Select table pairs to open this schema mapping.</p>
       <Link to="/table-matching/$id" params={{ id: tms.table_mapping_set_id }} search={{ project_id: projectId }} className="studio-utility">Open Table Mapping</Link>
     </section>;
   }
@@ -1044,7 +1016,7 @@ function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; p
             <div className="min-w-0">
               <h1 className="break-words">{(schemaPage ? pms?.name : tms.name) || heading}</h1>
               <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted-foreground" aria-live="polite">
-                <span>{stats.approvedTables} of {stats.totalTables} table pairs approved</span>
+                <span>{stats.selectedTableCount} of {stats.totalTables} table pairs selected</span>
                 {stats.totalCols > 0 ? <strong className="font-semibold text-primary">{stats.mappedCols} of {stats.totalCols} columns mapped</strong>
                   : <span>{stats.suggestedCols > 0 ? `${stats.suggestedCols} column matches suggested` : "Column mappings pending"}</span>}
                 <span>{finalized ? "Approved" : "Draft"}</span>
@@ -1053,8 +1025,8 @@ function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; p
           </div>
           <div className="flex shrink-0 items-center gap-2">
             {activeTab === "tables" && <button type="button" onClick={() => void continueToSchemas()}
-              disabled={saving || analyzingPairs} className="rounded-md bg-primary px-3 py-2 text-sm font-medium text-primary-foreground disabled:opacity-45">
-              Continue <ArrowRight size={15} className="ml-1 inline" />
+              disabled={saving || analyzingPairs || (!finalized && !selectedPairs.length)} className="rounded-md bg-primary px-3 py-2 text-sm font-medium text-primary-foreground disabled:opacity-45">
+              Continue to Column Mapping <ArrowRight size={15} className="ml-1 inline" />
             </button>}
           </div>
         </header>
@@ -1083,40 +1055,60 @@ function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; p
         </div>}
         {activeTab === "columns" && (
           <div className="space-y-3">
-            <details className="rounded-md bg-muted/50 px-3 py-2">
-              <summary className="cursor-pointer text-sm font-medium">Bulk table selection{selectedSchemaPairs.size ? ` · ${selectedSchemaPairs.size} selected` : ""}</summary>
-              <div className="mt-4 flex flex-wrap items-center gap-2">
-                <input aria-label="Search tables for bulk AI" value={schemaTableQuery} onChange={event => setSchemaTableQuery(event.target.value)}
-                  placeholder="Search table pairs" className="h-9 rounded-md bg-muted px-3 text-sm" />
-                <button type="button" className="studio-utility" disabled={finalized || runningAiAll}
-                  onClick={() => chooseSchemaPairs(schemaTablePage.items.map(pair => pair.pair_id), true)}>Select page</button>
-                <button type="button" className="studio-utility" disabled={finalized || runningAiAll}
-                  onClick={() => chooseSchemaPairs(schemaPairChoices.map(pair => pair.pair_id), true)}>Select all matching</button>
-                <button type="button" className="studio-utility" disabled={runningAiAll}
-                  onClick={() => setSelectedSchemaPairs(new Set())}>Clear selection</button>
+            <section aria-label="Table pairs" className="space-y-3 rounded-lg bg-card p-4 shadow-sm">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-semibold">Table pairs</h2>
+                  <p className="mt-1 text-xs text-muted-foreground">Open a pair to edit its columns. Use the checkboxes for bulk actions.</p>
+                </div>
+                <span className="rounded-md bg-muted px-2 py-1 text-xs font-medium tabular-nums">{selectedSchemaPairs.size} selected</span>
               </div>
-              <div className="mt-2 divide-y divide-border">
-                {schemaTablePage.items.map(pair => <label key={pair.pair_id} className="flex items-center gap-2 py-2 text-sm">
-                  <input type="checkbox" checked={selectedSchemaPairs.has(pair.pair_id)} disabled={finalized || runningAiAll}
-                    onChange={event => chooseSchemaPairs([pair.pair_id], event.target.checked)} />
-                  <span className="break-all">{pair.source_table} → {pair.target_table}</span>
-                </label>)}
+              <div className="flex flex-wrap items-center gap-2">
+                <input aria-label="Search table pairs" value={schemaTableQuery} onChange={event => setSchemaTableQuery(event.target.value)}
+                  placeholder="Search source or destination" className="h-9 min-w-44 flex-1 rounded-md bg-muted px-3 text-sm" />
+                {!finalized && <>
+                  <button type="button" className="studio-utility" disabled={runningAiAll || !schemaTablePage.items.length}
+                    onClick={() => chooseSchemaPairs(schemaTablePage.items.map(pair => pair.pair_id), true)}>Select page</button>
+                  <button type="button" className="studio-utility" disabled={runningAiAll || !schemaPairChoices.length}
+                    onClick={() => chooseSchemaPairs(schemaPairChoices.map(pair => pair.pair_id), true)}>Select all matching</button>
+                  <button type="button" className="studio-utility" disabled={runningAiAll || !selectedSchemaPairs.size}
+                    onClick={() => setSelectedSchemaPairs(new Set())}>Clear selection</button>
+                </>}
               </div>
-              {!finalized && <button type="button" className="studio-utility"
-                disabled={!selectedSchemaPairs.size || runningAiAll || !!runningAiPairId || saving}
-                onClick={() => void runOnSelectedTables()}>
-                {runningAiAll ? `Analyzed ${mappingProgress} of ${selectedSchemaPairs.size} tables` : "Use AI on selected tables"}
-              </button>}
+              {!finalized && <div className="flex flex-wrap items-center gap-2">
+                <button type="button" className="studio-utility"
+                  disabled={!selectedSchemaPairs.size || !!pendingPair || saving || runningAiAll || !!runningAiPairId}
+                  onClick={() => void clearSelectedMasking()}>Turn off masking for selected tables</button>
+                <button type="button" className="studio-utility"
+                  disabled={!selectedSchemaPairs.size || runningAiAll || !!runningAiPairId || saving}
+                  onClick={() => void runOnSelectedTables()}>
+                  {runningAiAll ? `Analyzed ${mappingProgress} of ${selectedSchemaPairs.size} tables` : "Use AI on selected tables"}
+                </button>
+              </div>}
+              {finalized && <button type="button" className="studio-utility" disabled={saving} onClick={() => void reopenMapping()}>Reopen to edit masking</button>}
+              <div className="grid gap-1 sm:grid-cols-2">
+                {schemaTablePage.items.map(pair => {
+                  const active = pair.pair_id === currentPairBlock?.pair_id;
+                  const index = schemaPairs.findIndex(item => tablePairKey(item) === tablePairKey(pair));
+                  const masks = pair.columns.filter(column => column.transformation_rule === "mask").length;
+                  return <div key={pair.pair_id} className={`flex items-center gap-2 rounded-md px-2.5 py-1.5 ${active ? "bg-primary/10" : "bg-muted/40"}`}>
+                    {!finalized && <input type="checkbox" aria-label={`Bulk select ${pair.target_table}`}
+                      checked={selectedSchemaPairs.has(pair.pair_id)} disabled={runningAiAll}
+                      onChange={event => chooseSchemaPairs([pair.pair_id], event.target.checked)} />}
+                    <button type="button" className="min-w-0 flex-1 rounded-md px-1 py-1 text-left hover:text-primary"
+                      aria-pressed={active} disabled={index < 0} onClick={() => setSelectedPairIndex(index)}>
+                      <span className="block break-words font-mono text-xs font-medium">{pair.source_table} → {pair.target_table}</span>
+                      <span className="text-xs text-muted-foreground">{masks ? `${masks} masked` : pair.requires_masking ? "Masking required" : "Masking off"}</span>
+                    </button>
+                  </div>;
+                })}
+                {!schemaTablePage.items.length && <p className="text-sm text-muted-foreground">No table pairs match.</p>}
+              </div>
               <ListPagination page={schemaTablePage} />
-              {!finalized && <button type="button" className="studio-utility ml-2"
-                disabled={!selectedSchemaPairs.size || !!pendingPair || saving || runningAiAll || !!runningAiPairId}
-                onClick={() => void clearSelectedMasking()}>Turn off masking for selected tables</button>}
-            </details>
+            </section>
             <div className="space-y-2">
               <div className="flex flex-wrap items-center gap-2">
-                <div className="min-w-0 basis-full sm:basis-72 sm:flex-1">
-                  <TablePairCustomDropdown pairs={schemaPairs} selectedIndex={selectedPairIndex} onSelect={setSelectedPairIndex} />
-                </div>
+                {currentPairBlock && <h2 className="font-mono text-sm font-semibold">{currentPairBlock.source_table} → {currentPairBlock.target_table}</h2>}
                 {currentPairBlock && <span className="text-xs font-semibold text-primary">
                   {currentPairBlock.columns.filter(column => {
                     const effective = { ...column, ...columnEdits[currentPairBlock.pair_id]?.[column.rule_id] };
@@ -1351,9 +1343,9 @@ function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; p
             <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_12rem]">
               <input value={tableQuery} onChange={event => setTableQuery(event.target.value)} aria-label="Search table pairs"
                 placeholder="Search source or target tables" className="h-10 rounded-md bg-background px-3 text-sm shadow-sm" />
-              <CustomSelect label="Filter by status" value={tableFilter} onChange={setTableFilter} options={[
-                { value: "ALL", label: "All pairs" }, { value: "PENDING", label: "Pending" },
-                { value: "APPROVED", label: "Approved" }, { value: "REJECTED", label: "Rejected" },
+              <CustomSelect label="Filter by selection" value={tableFilter} onChange={setTableFilter} options={[
+                { value: "ALL", label: "All pairs" }, { value: "SELECTED", label: "Selected" },
+                { value: "UNSELECTED", label: "Unselected" },
               ]} />
             </div>
             {!finalized && <section aria-label="Table pair actions" className="space-y-3 rounded-lg bg-muted/60 p-3 sm:p-4">
@@ -1382,10 +1374,6 @@ function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; p
                 <details className="relative">
                   <summary className="studio-utility cursor-pointer list-none">More ▾</summary>
                   <div className="absolute right-0 z-20 mt-1 grid w-44 gap-1 rounded-md bg-popover p-2 shadow-lg sm:left-0 sm:right-auto">
-                    <button type="button" className="studio-utility" disabled={!selectedPairs.length || analyzingPairs || saving}
-                      onClick={event => { setTablePairs(pairs => pairs.map(pair => selectedTableKeys.has(tablePairKey(pair)) ? { ...pair, match_status: "APPROVED" } : pair)); event.currentTarget.closest("details")?.removeAttribute("open"); }}>Approve selected</button>
-                    <button type="button" className="studio-utility" disabled={analyzingPairs || saving}
-                      onClick={() => setTablePairs(pairs => pairs.map(pair => pair.match_status === "REJECTED" ? pair : { ...pair, match_status: "APPROVED" }))}>Approve all pending</button>
                     <button type="button" className="studio-utility text-destructive" disabled={!selectedPairs.length || analyzingPairs || saving}
                       onClick={event => { setConfirmBulkDelete(true); event.currentTarget.closest("details")?.removeAttribute("open"); }}>Delete selected</button>
                     <button type="button" className="studio-utility" disabled={analyzingPairs || saving}
@@ -1413,12 +1401,10 @@ function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; p
                       <p className="text-xs text-muted-foreground">{pair.match_status === "MANUAL_OVERRIDE" || pair.rules_applied?.includes("manual_pairing") ? "Manual pairing" : `${Math.round(pair.confidence_score * 100)}% confidence`} · {pair.match_status.replaceAll("_", " ").toLowerCase()}</p>
                     </div>
                     {!finalized && <div className="flex flex-wrap gap-2">
-                      <button type="button" className="studio-utility" disabled={analyzingPairs || saving} onClick={() => handleToggleTableApproval(index)}>{pair.match_status === "APPROVED" ? "Undo approval" : "Approve"}</button>
                       <details className="relative">
                         <summary aria-label={`Actions for ${pair.target_table}`} className="studio-utility cursor-pointer list-none">More ▾</summary>
                         <div className="absolute right-0 z-20 mt-1 grid w-40 gap-1 rounded-md bg-popover p-2 shadow-lg">
                           <button type="button" className="studio-utility" disabled={analyzingPairs || saving} onClick={() => { setEditingTableIndex(index); setShowAddPairModal(true); }}>Edit pair</button>
-                          <button type="button" className="studio-utility" onClick={() => handleRejectTable(index)} disabled={analyzingPairs || saving || pair.match_status === "REJECTED"}>Reject</button>
                           <button type="button" className="studio-utility text-destructive" disabled={analyzingPairs || saving} onClick={() => handleRemoveTablePair(index)}>Remove</button>
                           <label className="flex items-center gap-2 px-1 py-2 text-xs">
                             <input type="checkbox" checked={!!pair.requires_masking} disabled={analyzingPairs || saving}
@@ -1550,10 +1536,10 @@ function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; p
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div className="p-4 rounded-xl border border-border bg-muted space-y-1">
                 <div className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
-                  Tables Approved
+                  Tables in mapping
                 </div>
                 <div className="text-lg font-semibold font-mono text-foreground">
-                  {pms?.pairs.length ?? 0} approved table pairs
+                  {pms?.pairs.length ?? 0} table pairs
                 </div>
               </div>
 
@@ -1832,26 +1818,20 @@ function TablePairCustomDropdown({
         type="button"
         onClick={() => setOpen((o) => !o)}
         aria-expanded={open}
-        className={`w-full min-h-[42px] px-3.5 py-2 rounded-xl border bg-background text-left flex items-center justify-between gap-3 transition ${
+        className={`w-full min-h-[42px] rounded-lg bg-card px-3 py-2 text-left shadow-sm flex items-center justify-between gap-3 transition ${
           open
-            ? "border-primary ring-[3px] ring-primary/10"
-            : "border-border hover:border-border"
+            ? "ring-2 ring-primary/30"
+            : "hover:bg-muted"
         }`}
       >
         {selected ? (
           <div className="flex items-center gap-2 flex-wrap min-w-0 flex-1 font-mono text-xs sm:text-[13px]">
-            <span className="text-muted-foreground font-normal">
-              #{selectedIndex + 1}
-            </span>
             <span className="font-semibold text-foreground break-all">
               {selected.source_table}
             </span>
             <ArrowRight className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
             <span className="font-semibold text-foreground break-all">
               {selected.target_table}
-            </span>
-            <span className="ml-auto text-[11px] font-medium text-muted-foreground shrink-0">
-              {Math.round((selected.confidence_score || 0) * 100)}%
             </span>
           </div>
         ) : (
@@ -1899,7 +1879,6 @@ function TablePairCustomDropdown({
             ) : (
               paginated.map(({ pair, idx }) => {
                 const isSelected = idx === selectedIndex;
-                const isApproved = pair.match_status === "APPROVED";
 
                 return (
                   <button
@@ -1915,7 +1894,6 @@ function TablePairCustomDropdown({
                   >
                     <div className="min-w-0 flex-1 space-y-1">
                       <div className="flex items-center gap-1.5 flex-wrap font-mono text-xs">
-                        <span className="text-muted-foreground">#{idx + 1}</span>
                         <span
                           className={`break-all ${
                             isSelected
@@ -1930,16 +1908,7 @@ function TablePairCustomDropdown({
                           {pair.target_table}
                         </span>
                       </div>
-                      <div className="flex items-center gap-2 text-[10.5px] font-mono text-muted-foreground">
-                        <span>
-                          {Math.round((pair.confidence_score || 0) * 100)}% match
-                        </span>
-                        {isApproved && (
-                          <span className="text-emerald-600 font-medium">
-                            · Approved
-                          </span>
-                        )}
-                      </div>
+
                     </div>
 
                     {isSelected && (

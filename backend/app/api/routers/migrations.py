@@ -87,15 +87,15 @@ def preview_migration_preflight(req: CreateRunRequest, auth: AuthContext = Depen
             req.included_pair_ids, findings=findings,
         )
         target = store.get_system(auth.tenant_id, mapping.target_system_id) if mapping.target_system_id else None
+        manifest = MigrationManifest(
+            project_id=req.project_id, target_system_id=mapping.target_system_id or "",
+            source_system_id=mapping.source_system_id or "", pair_mapping_set_id=mapping.set_id,
+            table_load_configs=configs, table_order=req.table_order,
+        )
         if not any(item["severity"] == "error" for item in findings):
-            manifest = MigrationManifest(
-                project_id=req.project_id, target_system_id=mapping.target_system_id or "",
-                source_system_id=mapping.source_system_id or "", pair_mapping_set_id=mapping.set_id,
-                table_load_configs=configs, table_order=req.table_order,
-            )
             destination_check = migration_service.screen_migration_start(auth.tenant_id, manifest, mapping, findings)
-            if not any(issue["severity"] == "error" for issue in findings):
-                load_order = migration_service.preview_table_order(auth.tenant_id, manifest, mapping, target, findings)
+        if configs:
+            load_order = migration_service.preview_table_order(auth.tenant_id, manifest, mapping, target, findings)
         if target and str(target.connector_type).lower() == "supabase":
             for config in configs:
                 if config.generated_integer_keys:

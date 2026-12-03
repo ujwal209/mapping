@@ -97,6 +97,7 @@ export const pairMappingApi = {
     body: {
       table_mapping_set_id: string
       approved_only?: boolean
+      selected_pairs?: [string, string][]
       sync_set_id?: string
       ontology_version_id?: string
       name?: string

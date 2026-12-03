@@ -51,7 +51,7 @@ function SchemaMappings() {
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
     {!sets && !error && <WorkspaceLoading label="Loading schema mappings…" />}
     {sets && <div className="studio-panel p-4">
-      {!displayed.total && <p className="text-sm text-muted-foreground">{query ? 'No mappings match your search.' : 'No schema mappings in this project yet. Approve table pairs to create one.'}</p>}
+      {!displayed.total && <p className="text-sm text-muted-foreground">{query ? 'No mappings match your search.' : 'No schema mappings in this project yet. Select table pairs in Table Mapping to create one.'}</p>}
       {displayed.total > 0 && <div className="overflow-x-auto">
         <table className="w-full min-w-[34rem] text-left text-sm">
           <thead className="text-xs text-muted-foreground">

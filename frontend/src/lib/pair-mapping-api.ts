@@ -177,6 +177,7 @@ export const pairMappingApi = {
     setId: string,
     pairId: string,
     body: {
+      requires_masking?: boolean
       adjustments: Array<{
         target_column: string
         matched_source_column?: string | null

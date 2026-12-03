@@ -117,6 +117,7 @@ function NewMigrationPage() {
   const [tableLoadModes, setTableLoadModes] = useState<Record<string, 'UPSERT' | 'APPEND' | 'REPLACE'>>({});
   const [uniqueKeys, setUniqueKeys] = useState<Record<string, string[]>>({});
   const [maskingColumns, setMaskingColumns] = useState<Record<string, string[]>>({});
+  const [openMaskingPair, setOpenMaskingPair] = useState('');
   const [tableSearch, setTableSearch] = useState('');
   const [selectedOnly, setSelectedOnly] = useState(false);
   const [tablePage, setTablePage] = useState(0);
@@ -256,6 +257,7 @@ function NewMigrationPage() {
     setTablePage(0);
     setUniqueKeys({});
     setMaskingColumns({});
+    setOpenMaskingPair('');
     const chosen = mappingSets.find((s) => s.set_id === setId);
     if (chosen) {
       setName(chosen.name ? `${chosen.name} Migration` : 'Data Pipeline Migration');
@@ -496,10 +498,16 @@ function NewMigrationPage() {
                       column.transformation_rule !== 'generate_key_integer' &&
                       (column.matched_source_column || column.generation_keys?.length || column.default_value));
 
+                    const approvedMasks = p.columns.filter(column => column.transformation_rule === 'mask').map(column => column.target_column);
+                    const selectedMasks = maskingColumns[p.pair_id] ?? [];
+                    const maskCount = new Set([...approvedMasks, ...selectedMasks]).size;
+                    const missingMasks = p.requires_masking && !maskCount;
+                    const maskingOpen = openMaskingPair === p.pair_id;
+
                     return (
                       <div
                         key={p.pair_id}
-                        className={`p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition ${
+                        className={`p-3 flex flex-wrap items-start sm:items-center justify-between gap-3 transition ${
                           included ? 'bg-background' : 'bg-muted opacity-60'
                         }`}
                       >
@@ -567,26 +575,58 @@ function NewMigrationPage() {
                               }} />
                           </label>
                         </details>}
-                        {included && p.requires_masking && <details open className="w-full shrink-0 space-y-1 text-xs sm:w-44">
-                          <summary className="cursor-pointer font-semibold">Masking required</summary>
-                          <div className="max-h-32 space-y-1 overflow-auto rounded-md bg-muted p-2">
-                            {maskable.length === 0 && <p>Map eligible sensitive columns in Schema Mapping.</p>}
-                            {maskable.map(column => {
-                              const name = column.target_column;
-                              const approvedMask = column.transformation_rule === 'mask';
-                              const active = approvedMask || !!maskingColumns[p.pair_id]?.includes(name);
-                              return <label key={name} className="flex items-center gap-2 break-all">
-                                <input type="checkbox" checked={active} disabled={approvedMask} onChange={event => {
-                                  const checked = event.target.checked;
-                                  setMaskingColumns(current => ({ ...current, [p.pair_id]: checked
-                                    ? [...(current[p.pair_id] ?? []), name]
-                                    : (current[p.pair_id] ?? []).filter(field => field !== name) }));
-                                }} />
-                                {name}
-                              </label>;
-                            })}
-                          </div>
-                        </details>}
+                        {included && <button type="button" aria-expanded={maskingOpen}
+                          aria-controls={`masking-${p.pair_id}`}
+                          onClick={() => setOpenMaskingPair(maskingOpen ? '' : p.pair_id)}
+                          className={`rounded-md px-2.5 py-1.5 text-xs font-medium ${missingMasks ? 'bg-destructive/10 text-destructive' : 'bg-muted text-foreground hover:bg-muted/70'}`}>
+                          {missingMasks ? 'Masking required · choose columns' : maskCount ? `Masking · ${maskCount} selected` : 'Masking · off'}
+                        </button>}
+                        {included && maskingOpen && (
+                          <section id={`masking-${p.pair_id}`} aria-label={`Masking for ${p.target_table}`}
+                            className="basis-full space-y-3 rounded-lg bg-muted/50 p-4 text-xs">
+                            <div className="flex flex-wrap items-start justify-between gap-2">
+                              <div className="space-y-1">
+                                <h3 className="text-sm font-semibold">Masking for {p.target_table}</h3>
+                                <p className="text-muted-foreground">Selected values are hidden in the destination copy. The source values stay intact.</p>
+                              </div>
+                              <button type="button" disabled={!selectedMasks.length}
+                                onClick={() => setMaskingColumns(current => ({ ...current, [p.pair_id]: [] }))}
+                                className="rounded-md px-2 py-1 text-primary underline disabled:opacity-40">Reset to mapping</button>
+                            </div>
+                            {missingMasks && <p role="alert" className="rounded-md bg-destructive/10 px-3 py-2 text-destructive">
+                              Select the sensitive columns that need masking before starting this migration.
+                            </p>}
+                            {!p.requires_masking && !maskCount && <p className="text-muted-foreground">Masking is optional for this table. Select any sensitive columns you want to hide.</p>}
+                            {maskCount > 0 && <p className="rounded-md bg-amber-500/10 px-3 py-2 text-foreground">
+                              Masking changes the values written to the destination. Review the masked output before approving the load.
+                            </p>}
+                            <fieldset className="grid max-h-48 gap-2 overflow-auto sm:grid-cols-2 lg:grid-cols-3">
+                              <legend className="mb-2 font-medium">Destination columns</legend>
+                              {maskable.length === 0 && <p className="text-muted-foreground">No mapped non-key columns can be selected. Review the column mapping.</p>}
+                              {[...new Map([...maskable, ...p.columns.filter(column => approvedMasks.includes(column.target_column))].map(column => [column.target_column, column])).values()].map(column => {
+                                const name = column.target_column;
+                                const approved = approvedMasks.includes(name);
+                                const active = approved || selectedMasks.includes(name);
+                                return <label key={name} className="flex items-start gap-2 rounded-md bg-card p-2.5 shadow-sm">
+                                  <input className="mt-0.5" type="checkbox" checked={active} disabled={approved} onChange={event => {
+                                    const checked = event.target.checked;
+                                    setMaskingColumns(current => ({ ...current, [p.pair_id]: checked
+                                      ? [...(current[p.pair_id] ?? []), name]
+                                      : (current[p.pair_id] ?? []).filter(field => field !== name) }));
+                                  }} />
+                                  <span className="min-w-0 break-words">
+                                    <span className="block font-medium">{name}</span>
+                                    {approved && <span className="text-muted-foreground">From approved mapping</span>}
+                                  </span>
+                                </label>;
+                              })}
+                            </fieldset>
+                            <p className="text-muted-foreground">Key columns stay available for matching and relationships. To change a mask inherited from the approved mapping, edit and reapprove that mapping.</p>
+                            <Link to="/schema-mapping/$id" params={{ id: selectedSet.set_id }}
+                              search={{ project_id: projectId, review: true }} className="font-medium text-primary underline">Review approved masking rules</Link>
+                          </section>
+                        )}
+
                       </div>
                     );
                   })}
@@ -660,10 +700,15 @@ function NewMigrationPage() {
                     const pair = selectedSet?.pairs.find(pair => pair.target_table === issue.table && selectedTables[pair.pair_id]);
                     if (pair) handleToggleTable(pair.pair_id);
                   }}>Exclude {issue.table} from this run</button>}
-                  {issue.code === 'MASKING_COLUMNS_REQUIRED' && <button type="button" className="mt-2 text-xs font-semibold text-primary underline" onClick={() => {
+                  {['MASKING_COLUMNS_REQUIRED', 'INVALID_MASKING_FIELDS'].includes(issue.code) && <button type="button" className="mt-2 text-xs font-semibold text-primary underline" onClick={() => {
                     setTableSearch(issue.table ?? '');
                     setTablePage(0);
                     setSelectedOnly(true);
+                    const pair = selectedSet?.pairs.find(pair => pair.target_table === issue.table && selectedTables[pair.pair_id]);
+                    if (pair) {
+                      setOpenMaskingPair(pair.pair_id);
+                      window.requestAnimationFrame(() => document.getElementById(`masking-${pair.pair_id}`)?.scrollIntoView({ block: 'nearest' }));
+                    }
                   }}>Find {issue.table} masking settings</button>}
                 </li>)}
               </ul>

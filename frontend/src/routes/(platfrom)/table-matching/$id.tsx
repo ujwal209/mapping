@@ -200,6 +200,7 @@ function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; p
   const [reviewerName, setReviewerName] = useState("Lead Data Architect");
   const [reviewComments, setReviewComments] = useState("");
   const [finalizing, setFinalizing] = useState(false);
+  const [maskingRequirements, setMaskingRequirements] = useState<Record<string, boolean>>({});
   const [finalized, setFinalized] = useState(false);
 
   // Active Section View
@@ -724,8 +725,9 @@ function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; p
   const saveCurrentPairColumns = async () => {
     if (!pms || !currentPairBlock) return;
     const pairId = currentPairBlock.pair_id;
-    const pairEdits = columnEdits[pairId];
-    if (!pairEdits || Object.keys(pairEdits).length === 0) {
+    const pairEdits = columnEdits[pairId] ?? {};
+    const requiresMasking = maskingRequirements[pairId];
+    if (Object.keys(pairEdits).length === 0 && requiresMasking === undefined) {
       toast.info("No column modifications to save for this table.");
       return;
     }
@@ -746,10 +748,16 @@ function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; p
     try {
       const updated = await pairMappingApi.reviewPair(pms.set_id, pairId, {
         adjustments,
+        requires_masking: requiresMasking,
         actor: reviewerName,
         comments: "Reviewed in Mapping Studio",
       });
       setPms(updated);
+      setMaskingRequirements(prev => {
+        const next = { ...prev };
+        delete next[pairId];
+        return next;
+      });
       setColumnEdits((prev) => {
         const next = { ...prev };
         delete next[pairId];
@@ -823,6 +831,12 @@ function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; p
   const handleFinalizeAndApproveAll = async () => {
     if (!pms || !tms) return;
     if (approvalBlockers.length) return;
+    if (Object.keys(maskingRequirements).length || Object.values(columnEdits).some(edits =>
+      Object.values(edits).some(edit => edit.transformation_rule !== undefined),
+    )) {
+      toast.error("Save your masking and transformation changes before approving this mapping.");
+      return;
+    }
     setFinalizing(true);
     try {
       const finalizedSet = await pairMappingApi.finalize(pms.set_id, {
@@ -1082,6 +1096,53 @@ function UnifiedStudioInner({ setId, project, mode, review }: { setId: string; p
                   onClick={() => void saveCurrentPairColumns()} disabled={saving || runningAiAll || !!runningAiPairId ||
                     !Object.keys(columnEdits[currentPairBlock.pair_id] ?? {}).length}>Save columns</button>}
               </div>
+              {currentPairBlock && (() => {
+                const pair = currentPairBlock;
+                const required = maskingRequirements[pair.pair_id] ?? pair.requires_masking;
+                const columns = pair.columns.map(column => ({ ...column, ...columnEdits[pair.pair_id]?.[column.rule_id] }));
+                const masks = columns.filter(column => column.transformation_rule === "mask");
+                const eligible = columns.filter(column => column.transformation_rule === "mask" ||
+                  (column.matched_source_column && !column.target_primary_key && (!column.transformation_rule || column.transformation_rule === "direct_cast")));
+                const busy = finalized || saving || runningAiAll || !!runningAiPairId;
+                return <details className="rounded-lg bg-muted/50 p-3">
+                  <summary className="cursor-pointer text-sm font-semibold">
+                    Masking · {required && !masks.length ? "Required, choose columns" : masks.length ? `${masks.length} selected` : "Off"}
+                  </summary>
+                  <div className="mt-3 space-y-3 text-sm">
+                    <p className="text-muted-foreground">Hide selected values in the migrated copy. Source data stays intact.</p>
+                    {finalized && <button type="button" className="studio-utility" disabled={saving} onClick={() => void reopenMapping()}>Reopen to edit masking</button>}
+                    <label className="flex items-center gap-2 font-medium">
+                      <input type="checkbox" checked={required} disabled={busy} onChange={event => {
+                        const checked = event.target.checked;
+                        setMaskingRequirements(previous => ({ ...previous, [pair.pair_id]: checked }));
+                      }} />
+                      Require masking for {pair.target_table}
+                    </label>
+                    {required && masks.length === 0 && <p role="alert" className="text-destructive">Select at least one column or turn off the masking requirement.</p>}
+                    {!required && masks.length > 0 && <p className="text-muted-foreground">Selected columns still mask their values when the table requirement is off.</p>}
+                    <div className="grid max-h-48 gap-2 overflow-auto sm:grid-cols-2 lg:grid-cols-3">
+                      {eligible.map(column => <label key={column.rule_id} className="flex items-center gap-2 rounded-md bg-card p-2 shadow-sm">
+                        <input type="checkbox" checked={column.transformation_rule === "mask"} disabled={busy}
+                          onChange={event => handleEditColumn(column.rule_id, { transformation_rule: event.target.checked ? "mask" : column.matched_source_column ? "direct_cast" : null })} />
+                        <span className="break-all font-mono text-xs">{column.target_column}</span>
+                      </label>)}
+                      {!eligible.length && <p className="text-muted-foreground">Map a non-key column before selecting it for masking.</p>}
+                    </div>
+                    <p className="text-xs text-muted-foreground">Primary keys and columns with other transformations are excluded from this picker.</p>
+                    {!finalized && <div className="flex flex-wrap gap-2">
+                      <button type="button" className="studio-utility" disabled={busy || (!required && !masks.length)} onClick={() => {
+                        setMaskingRequirements(previous => ({ ...previous, [pair.pair_id]: false }));
+                        for (const column of masks) {
+                          handleEditColumn(column.rule_id, { transformation_rule: column.matched_source_column ? "direct_cast" : null });
+                        }
+                      }}>Turn off all masking</button>
+                      <button type="button" className="studio-utility" disabled={busy || (required && !masks.length) ||
+                        (maskingRequirements[pair.pair_id] === undefined && !Object.keys(columnEdits[pair.pair_id] ?? {}).length)}
+                        onClick={() => void saveCurrentPairColumns()}>Save masking</button>
+                    </div>}
+                  </div>
+                </details>;
+              })()}
               <details className="px-1 py-1">
                 <summary className="cursor-pointer text-xs font-medium text-muted-foreground">Evidence and matching settings</summary>
               {selectedPair?.rationale && (

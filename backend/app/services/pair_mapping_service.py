@@ -608,6 +608,7 @@ class PairMappingService:
         adjustments: List[Dict[str, Any]],
         actor: str,
         comments: Optional[str] = None,
+        requires_masking: Optional[bool] = None,
     ) -> PairMappingSet:
         pms = self.get_set(tenant_id, set_id)
         if not pms:
@@ -621,6 +622,8 @@ class PairMappingService:
 
         previous_update = pms.updated_at
         self._apply_pair_adjustments(tenant_id, block, adjustments, actor, comments)
+        if requires_masking is not None:
+            block.requires_masking = requires_masking
         pms.updated_at = time.time()
         self._save(tenant_id, pms, expected_updated_at=previous_update)
 
@@ -658,6 +661,8 @@ class PairMappingService:
                 col.is_auto_mapped = False
                 col.needs_review = False
             if "transformation_rule" in adj:
+                if adj["transformation_rule"] == "mask" and (col.target_primary_key or not col.matched_source_column):
+                    raise ValueError(f"Masking requires a mapped non-key column: {col.target_column}.")
                 col.transformation_rule = adj["transformation_rule"]
                 col.generation_keys = []
                 if col.transformation_rule == "generate_key_uuid":

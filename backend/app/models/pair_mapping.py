@@ -148,6 +148,7 @@ class ColumnAdjustment(BaseModel):
 
 class ReviewPairRequest(BaseModel):
     adjustments: List[ColumnAdjustment] = Field(default_factory=list)
+    requires_masking: Optional[bool] = None
     actor: str = "reviewer@company.com"
     comments: Optional[str] = None
 

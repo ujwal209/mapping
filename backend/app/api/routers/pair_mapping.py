@@ -212,6 +212,7 @@ def review_pair(
             set_id=set_id,
             pair_id=pair_id,
             adjustments=[a.model_dump(exclude_unset=True) for a in req.adjustments],
+            requires_masking=req.requires_masking,
             actor=auth.user_id,
             comments=req.comments,
         )

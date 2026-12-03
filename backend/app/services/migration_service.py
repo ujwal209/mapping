@@ -2717,8 +2717,19 @@ class MigrationService:
                     findings.append({"severity": "warning", "code": "UPSERT_WITHOUT_KEY", "table": pair.target_table,
                                      "fields": [], "message": f"{pair.target_table} has no discovered key for matching existing rows.",
                                      "hint": "Use Append if you only want inserts, or refresh target metadata and verify the primary key."})
-            if set(resolved_masking) - material_columns or set(resolved_masking) & set(resolved_pk):
-                raise PlatformException(code="INVALID_MASKING_FIELDS", message="Masking fields must be mapped and cannot be target keys.", status_code=422)
+            invalid_masks = sorted((set(resolved_masking) - material_columns) | (set(resolved_masking) & target_keys))
+            if invalid_masks:
+                issue = {
+                    "severity": "error", "code": "INVALID_MASKING_FIELDS", "table": pair.target_table,
+                    "fields": invalid_masks, "message": f"{pair.target_table} has columns that cannot be masked.",
+                    "hint": "Remove unmapped and primary-key columns from Masking. If a column is masked by an approved rule, edit and reapprove its mapping.",
+                }
+                if findings is None:
+                    raise PlatformException(
+                        code=issue["code"], message=issue["message"], remediation_hint=issue["hint"],
+                        details={"table": issue["table"], "fields": invalid_masks}, status_code=422,
+                    )
+                findings.append(issue)
             totals = ovr.get("control_total_columns")
             numeric_columns = [c.target_column for c in pair.columns if c.target_column in material_columns
                                and any(word in c.target_datatype.lower() for word in ("int", "numeric", "decimal", "money", "float", "double", "real"))]

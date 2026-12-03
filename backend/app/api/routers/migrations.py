@@ -256,7 +256,7 @@ def list_migrations(
 @router.get(
     "/migrations/{run_id}",
     response_model=MigrationRun,
-    response_model_exclude={"log_entries", "logged_status"},
+    response_model_exclude={"logged_status"},
     summary="Get migration run details",
 )
 def get_migration(
@@ -264,7 +264,8 @@ def get_migration(
     auth: AuthContext = Depends(get_auth_context),
 ):
     run = _require_run(run_id, auth)
-    return migration_service._backfill_run_identity(auth.tenant_id, run)
+    run = migration_service._backfill_run_identity(auth.tenant_id, run)
+    return run.model_copy(update={"log_entries": run.log_entries[-12:]})
 
 
 @router.get("/migrations/{run_id}/logs", summary="Read chronological migration diagnostics")

@@ -215,6 +215,18 @@ def test_reconciliation_normalizes_numeric_types_and_detects_changed_totals(monk
     assert len(exceptions) == 2
 
 
+def test_migration_details_include_only_recent_activity(monkeypatch):
+    from app.api.routers import migrations
+    from app.models.migration import MigrationLogEntry
+
+    run = MigrationRun(log_entries=[MigrationLogEntry(message=str(index), phase="LOAD") for index in range(60)])
+    monkeypatch.setattr(migrations, "_require_run", lambda *_: run)
+    monkeypatch.setattr(migrations.migration_service, "_backfill_run_identity", lambda _, record: record)
+    snapshot = migrations.get_migration(run.run_id, SimpleNamespace(tenant_id="tenant"))
+    assert [entry.message for entry in snapshot.log_entries] == [str(index) for index in range(48, 60)]
+    assert len(run.log_entries) == 60
+
+
 def test_migration_logs_filter_and_page_without_row_payload(monkeypatch):
     from app.api.routers import migrations
     from app.models.migration import MigrationErrorRecord, MigrationLogEntry

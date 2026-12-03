@@ -22,6 +22,7 @@ import { toast } from 'sonner';
 import { WorkspaceLoading } from '@/components/WorkspaceLoading';
 import { ListPagination, useListPage } from '@/components/ListPagination';
 import { MigrationRunNav } from '@/components/MigrationRunNav';
+import { MigrationExecution, MigrationTableCounters } from '@/components/MigrationExecution';
 import { resolveProjectId } from '../../../lib/api-config';
 import {
   migrationsApi,
@@ -87,6 +88,8 @@ function MigrationDetailPage() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [updatesDelayed, setUpdatesDelayed] = useState(false);
+  const pollingRef = useRef(false);
 
   // Review Context (Gate A)
   const [reviewContext, setReviewContext] = useState<ReviewContext | null>(null);
@@ -150,6 +153,8 @@ function MigrationDetailPage() {
 
   const loadRun = useCallback(
     async (quiet = false): Promise<MigrationRun | null> => {
+      if (quiet && pollingRef.current) return null;
+      if (quiet) pollingRef.current = true;
       const seq = ++requestSeqRef.current;
       if (!quiet) setLoading(true);
       else setRefreshing(true);
@@ -159,16 +164,19 @@ function MigrationDetailPage() {
         const data = await migrationsApi.get(runId);
         if (seq < requestSeqRef.current) return null;
         setRun(data);
+        setUpdatesDelayed(false);
         if (data.state === 'AWAITING_LOAD_REVIEW') {
           void loadReviewContext();
         }
         return data;
       } catch (e: any) {
         if (seq >= requestSeqRef.current) {
-          setError(e?.message || 'Failed to load migration details');
+          if (quiet && runRef.current) setUpdatesDelayed(true);
+          else setError(e?.message || 'Failed to load migration details');
         }
         return null;
       } finally {
+        if (quiet) pollingRef.current = false;
         if (seq >= requestSeqRef.current) {
           setLoading(false);
           setRefreshing(false);
@@ -650,18 +658,7 @@ function MigrationDetailPage() {
               {run.retry_run_id ? 'Open retry' : 'Review foreign-key retry'}
             </button>}
           </div>
-          <ol className="grid grid-cols-2 gap-2 sm:grid-cols-4 xl:grid-cols-8">
-            {migrationPhases.map(([phase, label], index) => {
-              const current = index === phaseIndex;
-              const complete = index < phaseIndex || (phase === 'DONE' && run.state === 'SIGNED_OFF');
-              return <li key={phase} aria-current={current ? 'step' : undefined}
-                className={`flex min-h-9 items-center gap-2 rounded-md px-2 text-xs ${current ? 'bg-primary/10 font-semibold text-primary' : 'bg-muted/40 text-muted-foreground'}`}>
-                {complete && <Check size={14} className="shrink-0" />}
-                {current && isRunning && <LoaderCircle size={14} className="shrink-0 animate-spin" />}
-                {label}
-              </li>;
-            })}
-          </ol>
+          <MigrationExecution run={run} stale={updatesDelayed} />
           <dl className="grid grid-cols-2 gap-4 text-sm sm:grid-cols-4">
             <div><dt className="text-muted-foreground">Tables completed</dt><dd className="font-semibold tabular-nums">{fmtNum(tablesDone)} / {fmtNum(tablesTotal)}</dd></div>
             <div><dt className="text-muted-foreground">Source rows read</dt><dd className="font-semibold tabular-nums">{fmtNum(run.rows_extracted)}</dd></div>
@@ -857,27 +854,8 @@ function MigrationDetailPage() {
                           )}
                         </div>
 
-                        <div className="flex items-center gap-2.5 text-[11px] text-muted-foreground font-mono flex-wrap">
-                          <span>Extracted: {fmtNum(ts.rows_extracted)}</span>
-                          <span>·</span>
-                          <span className="text-foreground font-semibold">
-                            Loaded: {fmtNum(ts.rows_loaded)}
-                          </span>
-                          {Number(ts.rows_failed) > 0 && (
-                            <>
-                              <span>·</span>
-                              <span className="text-rose-700 font-semibold">
-                                Failed: {fmtNum(ts.rows_failed)}
-                              </span>
-                            </>
-                          )}
-                          {ts.duration_ms && (
-                            <>
-                              <span>·</span>
-                              <span>{(ts.duration_ms / 1000).toFixed(1)}s</span>
-                            </>
-                          )}
-                        </div>
+                        <MigrationTableCounters table={ts} />
+                        {!!ts.duration_ms && <p className="text-xs text-muted-foreground">Elapsed {(ts.duration_ms / 1000).toFixed(1)}s</p>}
 
                         {ts.error && (
                           <div className="text-[11px] text-rose-800 font-mono bg-rose-50 p-2 rounded-lg border border-rose-200 break-words">

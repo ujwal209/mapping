@@ -1272,6 +1272,8 @@ class MigrationService:
     ) -> None:
         run.phase = MigrationPhase.PREFLIGHT
         run.preflight_gates = []
+        self._log_run(run, "Checking source access, mapping rules, and destination availability.")
+        self._persist_run(tenant_id, run)
 
         src_sys = store.get_system(tenant_id, manifest.source_system_id)
         tgt_sys = store.get_system(tenant_id, manifest.target_system_id)
@@ -1438,6 +1440,8 @@ class MigrationService:
                     )
                 )
         elif tgt_conn is not None:
+            self._log_run(run, "Checking destination connectivity and load mode.")
+            self._persist_run(tenant_id, run)
             try:
                 health = tgt_conn.test_connection()
                 run.preflight_gates.append(
@@ -1568,6 +1572,7 @@ class MigrationService:
                 status.started_at = time.time()
 
             run.phase = MigrationPhase.EXTRACT
+            self._log_run(run, f"Reading source table {cfg.source_table} in batches of up to {BATCH_SIZE:,} rows.", table=cfg.target_table)
             self._persist_run(tenant_id, run)
 
             spool_path = _spool_file_for(spool_dir, cfg)
@@ -1588,6 +1593,7 @@ class MigrationService:
                         raw_batch=rows, spool_file=spool_file, preview_cache=preview_cache,
                     )
                     run.rows_extracted += len(rows)
+                    run.rows_transformed += count
                     transformed_count += count
                     self._log_run(run, f"Staged {count:,} of {len(rows):,} extracted rows", table=cfg.target_table)
                     if status:
@@ -1649,7 +1655,6 @@ class MigrationService:
             if status:
                 status.rows_total = status.rows_extracted
                 status.state = "STAGED"
-            run.rows_transformed += transformed_count
             total_rows_written += transformed_count
             self._persist_run(tenant_id, run)
 
@@ -2342,6 +2347,9 @@ class MigrationService:
                 continue
             if status:
                 status.state = "LOADING"
+                status.batch_size = BATCH_SIZE
+            self._log_run(run, f"Preparing {cfg.load_mode.value.lower()} into the destination.", table=cfg.target_table)
+            self._persist_run(tenant_id, run)
 
             try:
                 if references.get(cfg.target_table):
@@ -2363,6 +2371,10 @@ class MigrationService:
                 self._persist_run(tenant_id, run)
                 continue
 
+            if references.get(cfg.target_table):
+                self._log_run(run, "Foreign-key checks passed for staged rows. Starting destination writes.", table=cfg.target_table)
+                self._persist_run(tenant_id, run)
+
             if cfg.load_mode == LoadMode.REPLACE and hasattr(tgt_conn, "_tables"):
                 tgt_conn._tables[cfg.target_table] = []
 
@@ -2377,6 +2389,8 @@ class MigrationService:
                     batch.append(json.loads(line))
                     if len(batch) >= BATCH_SIZE:
                         self._wait_at_staging_boundary(run)
+                        if status and not status.write_started_at:
+                            status.write_started_at = time.time()
                         self._write_batch(
                             tgt_conn=tgt_conn,
                             config=cfg,
@@ -2390,10 +2404,15 @@ class MigrationService:
                         )
                         batch_index += 1
                         batch = []
+                        if status:
+                            status.rows_loaded = run.rows_loaded - loaded_before
+                            status.rows_failed = run.rows_failed - failed_before
                         self._persist_run(tenant_id, run)
 
                 if batch:
                     self._wait_at_staging_boundary(run)
+                    if status and not status.write_started_at:
+                        status.write_started_at = time.time()
                     self._write_batch(
                         tgt_conn=tgt_conn,
                         config=cfg,
@@ -2410,6 +2429,8 @@ class MigrationService:
                 status.rows_failed = run.rows_failed - failed_before
                 status.state = "FAILED" if status.rows_failed else "COMPLETED"
                 status.completed_at = time.time()
+                if status.started_at:
+                    status.duration_ms = (status.completed_at - status.started_at) * 1000
             if run.rows_failed == failed_before:
                 run.tables_completed += 1
             else:
@@ -2526,6 +2547,8 @@ class MigrationService:
         batch_size = manifest.batch_size or max(1, int(os.getenv("MIGRATION_BATCH_SIZE", str(DEFAULT_BATCH_SIZE))))
         spool_dir = cache.get("spool_dir") or os.path.join(os.getenv("MIGRATION_SPOOL_DIR", "/tmp/migration_spool"), run.run_id)
         for cfg in manifest.table_load_configs:
+            self._log_run(run, "Comparing staged rows with destination rows.", table=cfg.target_table)
+            self._persist_run(tenant_id, run)
             path = cache.get("spool", {}).get(cfg.target_table) or _spool_file_for(spool_dir, cfg)
             use_key_scope = cfg.primary_key_columns and cfg.load_mode != LoadMode.REPLACE
             key_index = closing(sqlite3.connect(path + ".keys")) if use_key_scope else nullcontext(None)

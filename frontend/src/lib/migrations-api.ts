@@ -129,6 +129,7 @@ export interface MigrationRun {
   rows_loaded: number;
   rows_failed: number;
   table_statuses: MigrationTableStatus[];
+  log_entries?: MigrationLogPage['items'];
   error_records: MigrationErrorRecord[];
   preflight_gates: PreflightGate[];
   error?: string | null;

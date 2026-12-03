@@ -147,6 +147,7 @@ export interface TableLoadOverride {
   load_mode: 'UPSERT' | 'APPEND' | 'REPLACE';
   primary_key_columns?: string[];
   additional_unique_columns?: string[];
+  upsert_key_columns?: string[];
   masking_columns?: string[];
 }
 

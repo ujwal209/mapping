@@ -291,6 +291,30 @@ def test_retry_identity_requires_review_and_reuses_attempt(monkeypatch):
     assert service.retry_run("tenant", run, "reviewer", use_target_identities=True) is attempt
 
 
+def test_supabase_upsert_uses_unique_key_and_keeps_database_id(monkeypatch):
+    import json
+    import httpx
+    from app.sdk.connectors.supabase_connector import SupabaseConnector
+
+    connector = SupabaseConnector({"url": "https://synthetic.invalid", "api_key": "test-key"})
+    client = httpx.Client
+
+    def write(request):
+        assert request.url.params["on_conflict"] == "mandt,matnr"
+        assert "resolution=merge-duplicates" in request.headers["Prefer"]
+        assert json.loads(request.content) == [{"mandt": "100", "matnr": "MAT-1000"}]
+        return httpx.Response(201, json=[{"id": 82, "mandt": "100", "matnr": "MAT-1000"}])
+
+    monkeypatch.setattr(httpx, "Client", lambda **_: client(transport=httpx.MockTransport(write)))
+    result = connector.write_batch([{"id": 999, "mandt": "100", "matnr": "MAT-1000"}], {
+        "target_dataset": "mara", "mode": "upsert", "generated_integer_keys": ["id"],
+        "primary_key_columns": ["id"], "upsert_key_columns": ["mandt", "matnr"],
+    })
+    assert result.accepted_records == 1
+    assert result.acknowledged_keys == [{"id": 82}]
+    assert result.database_generated_columns == ["id"]
+
+
 def test_foreign_key_retry_never_replays_successful_tables(monkeypatch):
     from app.models.migration import MigrationErrorRecord, MigrationTableStatus
 

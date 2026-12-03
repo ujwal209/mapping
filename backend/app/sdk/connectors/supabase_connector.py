@@ -1073,11 +1073,14 @@ class SupabaseConnector(BaseConnector):
         *,
         generated_integer_keys: tuple[str, ...] = (),
         key_columns: tuple[str, ...] = (),
+        upsert_key_columns: tuple[str, ...] = (),
     ) -> Dict[str, Any]:
         """Inserts records into a Supabase table."""
         if not records:
             return {"table": table, "inserted": 0, "updated": 0, "total": 0}
 
+        if upsert_key_columns and (self.use_postgres_wire or mode != "upsert"):
+            raise ValueError("An alternate Upsert key requires Supabase REST Upsert.")
         if self.use_postgres_wire and self._pg_connector:
             return self._pg_connector.write_records(table, records, mode)
 
@@ -1093,15 +1096,19 @@ class SupabaseConnector(BaseConnector):
                 else:
                     headers["Prefer"] = "return=representation"
 
-                eligible = set(generated_integer_keys) & set(key_columns) if mode == "append" else set()
+                alternate_upsert = mode == "upsert" and bool(upsert_key_columns)
+                eligible = set(generated_integer_keys) & set(key_columns) if mode == "append" or alternate_upsert else set()
                 confirmed = self._always_identity_columns
-                omitted = eligible & confirmed.get((self.rest_url, table), set())
+                omitted = eligible if alternate_upsert else eligible & confirmed.get((self.rest_url, table), set())
                 while True:
                     payload = [{key: value for key, value in row.items() if key not in omitted}
                                for row in records] if omitted else records
                     if omitted:
-                        headers["Prefer"] = "return=representation,missing=default"
-                    r = client.post(url, headers=headers, json=payload)
+                        headers["Prefer"] += ",missing=default" if "missing=default" not in headers["Prefer"] else ""
+                    if alternate_upsert:
+                        r = client.post(url, headers=headers, json=payload, params={"on_conflict": ",".join(upsert_key_columns)})
+                    else:
+                        r = client.post(url, headers=headers, json=payload)
                     if r.status_code != 400:
                         break
                     try:
@@ -1152,7 +1159,7 @@ class SupabaseConnector(BaseConnector):
         idempotency_context: Dict[str, Any],
     ) -> WriteBatchResult:
         """Writes a batch of records conforming to BaseConnector."""
-        if self.use_postgres_wire and self._pg_connector:
+        if self.use_postgres_wire and self._pg_connector and not idempotency_context.get("upsert_key_columns"):
             return self._pg_connector.write_batch(records, idempotency_context)
 
         table = (
@@ -1169,6 +1176,7 @@ class SupabaseConnector(BaseConnector):
                 table, records, mode=mode,
                 generated_integer_keys=tuple(idempotency_context.get("generated_integer_keys", ())),
                 key_columns=tuple(idempotency_context.get("primary_key_columns", ())),
+                upsert_key_columns=tuple(idempotency_context.get("upsert_key_columns", ())),
             )
             inserted = int(res.get("inserted", 0))
             return WriteBatchResult(

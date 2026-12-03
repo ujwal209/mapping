@@ -50,6 +50,7 @@ from app.models.migration import (
 from app.models.pair_mapping import SetStatus
 from app.sdk.connectors.registry import connector_registry
 from app.sdk.connectors.memory_connector import MemoryConnector
+from app.sdk.connectors.supabase_connector import SupabaseConnector
 from app.services.event_bus import event_bus
 from app.services.audit_service import audit_service
 from app.core.logging import correlation_id_ctx
@@ -91,7 +92,8 @@ def _identity_write_context(config: TableLoadConfig, pair: Any = None) -> dict:
         column.target_column for column in (pair.columns if pair else [])
         if column.transformation_rule == "generate_key_integer" and column.generation_keys
     ]
-    return {"generated_integer_keys": generated, "primary_key_columns": config.primary_key_columns}
+    return {"generated_integer_keys": generated, "primary_key_columns": config.primary_key_columns,
+            "upsert_key_columns": config.upsert_key_columns}
 
 
 def _identity_rejected(message: str) -> bool:
@@ -1025,7 +1027,7 @@ class MigrationService:
             rows = list(islice(self._iter_table_rows(src_conn, cfg.source_table, 5000), 50001))
             if len(rows) > 50000:
                 raise RuntimeError("Use Start migration to stage and migrate this table in batches.")
-            if manifest.review_mode != ReviewMode.STANDARD or cfg.requires_masking or cfg.load_mode == LoadMode.REPLACE:
+            if manifest.review_mode != ReviewMode.STANDARD or cfg.requires_masking or cfg.load_mode == LoadMode.REPLACE or cfg.upsert_key_columns:
                 raise RuntimeError("Use Start migration to run this table through pre-load review.")
 
             ts.rows_total = len(rows)
@@ -1051,7 +1053,8 @@ class MigrationService:
                 )
 
             validation_results = validate_worker.execute_validations(run_id, transformed, self._build_validations_from_pair(pair))
-            staged_keys = {_row_key(row, cfg.primary_key_columns) for row in transformed} if cfg.primary_key_columns else set()
+            match_keys = cfg.upsert_key_columns or cfg.primary_key_columns
+            staged_keys = {_row_key(row, match_keys) for row in transformed} if match_keys else set()
             if cfg.primary_key_columns:
                 failed = len(transformed) - len(staged_keys - {None})
                 validation_results.append(ValidationResult(run_id=run_id, rule_id="VAL-UNIQUE-KEY",
@@ -1606,7 +1609,7 @@ class MigrationService:
                 if keys is not None:
                     with open(spool_path + ".partial", encoding="utf-8") as staged_file:
                         for line in staged_file:
-                            key = _row_key(json.loads(line), cfg.primary_key_columns)
+                            key = _row_key(json.loads(line), cfg.upsert_key_columns or cfg.primary_key_columns)
                             if key is None or keys.execute("INSERT OR IGNORE INTO staged_keys VALUES (?)", (key,)).rowcount == 0:
                                 key_failures += 1
                     keys.commit()
@@ -1642,7 +1645,7 @@ class MigrationService:
                     run_id=run.run_id, rule_id="VAL-UNIQUE-KEY", validation_level="Uniqueness",
                     severity=RuleSeverity.ERROR, passed=not key_failures, total_records=transformed_count,
                     failed_count=key_failures, passed_count=transformed_count - key_failures,
-                    details={"target_table": cfg.target_table, "target_fields": cfg.primary_key_columns},
+                    details={"target_table": cfg.target_table, "target_fields": cfg.upsert_key_columns or cfg.primary_key_columns},
                 ))
                 if key_failures:
                     run.blocking_validation_failures += key_failures
@@ -1751,7 +1754,7 @@ class MigrationService:
             return True
         if run.warnings:
             return True
-        if any(cfg.requires_masking or cfg.load_mode == LoadMode.REPLACE for cfg in manifest.table_load_configs):
+        if any(cfg.requires_masking or cfg.load_mode == LoadMode.REPLACE or cfg.upsert_key_columns for cfg in manifest.table_load_configs):
             return True
         if any(g.name == "target_state" and g.status == "WARNING" for g in run.preflight_gates):
             return True
@@ -2066,6 +2069,19 @@ class MigrationService:
                             "severity": "error", "code": "REPLACE_UNSUPPORTED", "table": cfg.target_table, "fields": [],
                             "message": f"Replace is unavailable for {cfg.target_table} because the destination has no supported recovery checkpoint.",
                             "hint": "Choose Append or Upsert for this table.",
+                        })
+            if role == "Destination" and reachable:
+                alternate = [cfg for cfg in manifest.table_load_configs if cfg.upsert_key_columns]
+                rest = isinstance(connector, SupabaseConnector) and not connector.use_postgres_wire
+                groups, _ = self._destination_key_groups(tenant_id, manifest.project_id, system_id, connector, []) if alternate and rest else ({}, {})
+                for cfg in alternate:
+                    known = any(set(key) == set(cfg.upsert_key_columns) for key in groups.get(cfg.target_table, ()))
+                    if not rest or not known:
+                        blocking.append({
+                            "severity": "error", "code": "UPSERT_KEY_UNVERIFIED", "table": cfg.target_table,
+                            "fields": cfg.upsert_key_columns,
+                            "message": f"Cannot verify the alternate Upsert match key for {cfg.target_table}.",
+                            "hint": "Use Supabase REST with a unique key discovered from PostgreSQL metadata or a recorded unique-constraint error. Otherwise use Append.",
                         })
         report = None
         if not blocking:
@@ -2698,12 +2714,30 @@ class MigrationService:
             ]))
             resolved_load_mode = (ovr.get("load_mode") or "APPEND").upper()
             generated_keys = {column.target_column for column in pair.columns if column.transformation_rule == "generate_key_integer"}
-            if generated_keys and resolved_load_mode != "APPEND":
-                raise PlatformException(code="GENERATED_KEY_REQUIRES_APPEND", message=f"Use Append for {pair.target_table} to protect existing records from generated key collisions.", status_code=422)
+            upsert_keys = list(dict.fromkeys(ovr.get("upsert_key_columns") or [])) if resolved_load_mode == "UPSERT" else []
+            if upsert_keys and not generated_keys:
+                raise PlatformException(
+                    code="UPSERT_KEY_OVERRIDE_UNSUPPORTED", message=f"{pair.target_table} uses its destination primary key for Upsert.",
+                    remediation_hint="Leave the alternate match key blank when the mapping supplies the destination primary key.",
+                    status_code=422,
+                )
+            if generated_keys and resolved_load_mode != "APPEND" and not upsert_keys:
+                raise PlatformException(
+                    code="GENERATED_KEY_REQUIRES_APPEND",
+                    message=f"Choose an alternate unique match key for {pair.target_table} to use Upsert with generated IDs.",
+                    remediation_hint="Use Append or enter mapped columns from a destination unique constraint in Upsert match key.",
+                    status_code=422,
+                )
             if generated_keys - set(resolved_pk):
                 raise PlatformException(code="GENERATED_KEY_VALIDATION_REQUIRED", message=f"Keep generated keys in primary-key validation for {pair.target_table}.", status_code=422)
             material_columns = {column.target_column for column in pair.columns
                                 if column.matched_source_column or column.generation_keys or column.default_value not in (None, "")}
+            if set(upsert_keys) - (material_columns - generated_keys) or set(upsert_keys) & set(resolved_masking):
+                raise PlatformException(
+                    code="INVALID_UPSERT_KEY", message=f"{pair.target_table}: Upsert needs mapped, unmasked match columns.",
+                    remediation_hint="Map every column in the unique constraint, including any literal defaults. Generated IDs cannot be match columns.",
+                    details={"table": pair.target_table, "fields": upsert_keys}, status_code=422,
+                )
             additional_unique = list(dict.fromkeys(ovr.get("additional_unique_columns") or []))
             available_columns = {column.target_column for column in pair.columns}
             if target_dataset:
@@ -2769,6 +2803,7 @@ class MigrationService:
                     load_mode=LoadMode(resolved_load_mode),
                     primary_key_columns=resolved_pk,
                     additional_unique_columns=additional_unique,
+                    upsert_key_columns=upsert_keys,
                     generated_integer_keys=sorted(generated_keys),
                     depends_on=pair.depends_on,
                     control_total_columns=list(dict.fromkeys(totals)),

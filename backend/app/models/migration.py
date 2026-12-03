@@ -53,6 +53,7 @@ class TableLoadConfig(BaseModel):
     generated_integer_keys: List[str] = Field(default_factory=list)
     primary_key_columns: List[str] = Field(default_factory=list)
     additional_unique_columns: List[str] = Field(default_factory=list)
+    upsert_key_columns: List[str] = Field(default_factory=list)
     control_total_columns: List[str] = Field(default_factory=list)
     numeric_columns: List[str] = Field(default_factory=list)
     requires_masking: bool = False

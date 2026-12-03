@@ -116,6 +116,7 @@ function NewMigrationPage() {
   const [selectedTables, setSelectedTables] = useState<Record<string, boolean>>({});
   const [tableLoadModes, setTableLoadModes] = useState<Record<string, 'UPSERT' | 'APPEND' | 'REPLACE'>>({});
   const [uniqueKeys, setUniqueKeys] = useState<Record<string, string[]>>({});
+  const [upsertKeys, setUpsertKeys] = useState<Record<string, string[]>>({});
   const [maskingColumns, setMaskingColumns] = useState<Record<string, string[]>>({});
   const [openMaskingPair, setOpenMaskingPair] = useState('');
   const [tableSearch, setTableSearch] = useState('');
@@ -210,8 +211,8 @@ function NewMigrationPage() {
       included_pair_ids: pairs.map(pair => pair.pair_id),
       table_load_overrides: pairs.map(pair => ({ source_table: pair.source_table, target_table: pair.target_table,
         load_mode: tableLoadModes[pair.pair_id] || 'UPSERT', additional_unique_columns: uniqueKeys[pair.pair_id],
-        masking_columns: maskingColumns[pair.pair_id] })) };
-  }, [projectId, selectedSet, selectedTables, tableLoadModes, reviewMode, uniqueKeys, maskingColumns]);
+        masking_columns: maskingColumns[pair.pair_id], upsert_key_columns: upsertKeys[pair.pair_id] })) };
+  }, [projectId, selectedSet, selectedTables, tableLoadModes, reviewMode, uniqueKeys, maskingColumns, upsertKeys]);
   const [preflightRetry, setPreflightRetry] = useState(0);
   useEffect(() => {
     if (!preflightPayload) return;
@@ -256,6 +257,7 @@ function NewMigrationPage() {
     setSelectedOnly(false);
     setTablePage(0);
     setUniqueKeys({});
+    setUpsertKeys({});
     setMaskingColumns({});
     setOpenMaskingPair('');
     const chosen = mappingSets.find((s) => s.set_id === setId);
@@ -493,7 +495,8 @@ function NewMigrationPage() {
                   {matchingPairs.slice(visibleTablePage * ORDER_PAGE_SIZE, (visibleTablePage + 1) * ORDER_PAGE_SIZE).map((p) => {
                     const included = !!selectedTables[p.pair_id];
                     const mode = tableLoadModes[p.pair_id] || 'UPSERT';
-                    const requiresAppend = p.columns.some(column => column.transformation_rule === 'generate_key_integer');
+                    const hasGeneratedId = p.columns.some(column => column.transformation_rule === 'generate_key_integer');
+                    const destinationType = systemsMap[selectedSet.target_system_id ?? '']?.connector_type?.toLowerCase();
                     const maskable = p.columns.filter(column => !column.target_primary_key &&
                       column.transformation_rule !== 'generate_key_integer' &&
                       (column.matched_source_column || column.generation_keys?.length || column.default_value));
@@ -537,17 +540,22 @@ function NewMigrationPage() {
 
                         {included && (
                           <div className="flex items-center gap-1 self-end sm:self-center">
-                            {(['UPSERT', 'APPEND', 'REPLACE'] as const).filter(mode => !requiresAppend || mode === 'APPEND').map(
+                            {(['UPSERT', 'APPEND', 'REPLACE'] as const).map(
                               (m) => {
                                 const active = mode === m;
+                                const unavailable = m === 'REPLACE' ? destinationType !== 'memory' || hasGeneratedId
+                                  : m === 'UPSERT' && hasGeneratedId && destinationType !== 'supabase';
                                 return (
                                   <button
                                     key={m}
                                     type="button"
+                                    aria-pressed={active}
+                                    disabled={unavailable}
+                                    title={unavailable ? m === 'REPLACE' ? 'Replace requires a destination recovery checkpoint and mapped keys' : 'Generated IDs require a supported alternate Upsert key' : undefined}
                                     onClick={() =>
                                       handleSetTableMode(p.pair_id, m)
                                     }
-                                    className={`px-2 py-0.5 rounded text-[11px] font-mono font-medium transition ${
+                                    className={`px-2 py-0.5 rounded text-[11px] font-mono font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
                                       active
                                         ? 'bg-slate-900 text-white'
                                         : 'bg-muted text-muted-foreground hover:bg-slate-200'
@@ -560,6 +568,19 @@ function NewMigrationPage() {
                             )}
                           </div>
                         )}
+                        {included && mode === 'UPSERT' && hasGeneratedId && <label className="w-full space-y-1 rounded-md bg-muted/60 p-3 text-xs">
+                          <span className="block font-semibold">Upsert match key</span>
+                          <input className="w-full rounded-md bg-card px-2 py-1.5" placeholder="mandt, matnr"
+                            aria-label={`Upsert match key for ${p.target_table}`}
+                            defaultValue={upsertKeys[p.pair_id]?.join(', ') ?? ''}
+                            onBlur={event => {
+                              const columns = [...new Set(event.target.value.split(',').map(value => value.trim()).filter(Boolean))];
+                              if (columns.join(',') !== (upsertKeys[p.pair_id] ?? []).join(',')) {
+                                setUpsertKeys(current => ({ ...current, [p.pair_id]: columns }));
+                              }
+                            }} />
+                          <span className="block text-muted-foreground">Enter mapped columns from one destination unique constraint. Supabase keeps the ID of matched rows and assigns IDs to new rows.</span>
+                        </label>}
                         {included && mode === 'APPEND' && <details className="w-full shrink-0 text-xs sm:w-44">
                           <summary className="cursor-pointer font-medium text-muted-foreground">Additional unique key</summary>
                           <label className="mt-2 block space-y-1">

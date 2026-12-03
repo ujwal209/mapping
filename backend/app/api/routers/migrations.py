@@ -48,6 +48,7 @@ class TableLoadOverride(BaseModel):
     load_mode: LoadMode = LoadMode.UPSERT
     primary_key_columns: Optional[List[str]] = None
     additional_unique_columns: Optional[List[str]] = Field(default=None, max_length=16)
+    upsert_key_columns: Optional[List[str]] = Field(default=None, max_length=16)
     control_total_columns: Optional[List[str]] = None
     masking_columns: Optional[List[str]] = None
 

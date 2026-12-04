@@ -208,10 +208,12 @@ function OntologyStudioPage() {
   const [attrNullable, setAttrNullable] = useState(true)
 
   const [relModalOpen, setRelModalOpen] = useState(false)
+  const [editingRel, setEditingRel] = useState<{ ontologyId: string; id?: string; index: number } | null>(null)
   const [relSource, setRelSource] = useState('')
   const [relTarget, setRelTarget] = useState('')
   const [relCardinality, setRelCardinality] = useState('1:N')
   const [relLabel, setRelLabel] = useState('')
+  const [relDescription, setRelDescription] = useState('')
 
   /* Collapsible groups in tables & canvas (empty Set = minimized by default) */
   const [expandedCanvasCardIds, setExpandedCanvasCardIds] = useState<
@@ -1020,6 +1022,24 @@ function OntologyStudioPage() {
     setRelTarget(selectedOntology.entities[1].name)
     setRelCardinality('1:N')
     setRelLabel('has')
+    setRelDescription('')
+    setEditingRel(null)
+    setRelModalOpen(true)
+  }
+
+  const openEditRelationship = (index: number) => {
+    const graph = selectedOntology
+    const relation = graph?.relationships[index]
+    if (!graph || !relation) return
+    const resolve = (...refs: (string | undefined)[]) => graph.entities.find(entity =>
+      refs.some(ref => ref && [entity.entity_id, entity.name].some(value => value?.toLowerCase() === ref.toLowerCase())),
+    )?.name ?? ''
+    setEditingRel({ ontologyId: graph.ontology_version_id, id: relation.relationship_id, index })
+    setRelSource(resolve(relation.source_entity_id, relation.source_entity_name, relation.source_entity))
+    setRelTarget(resolve(relation.target_entity_id, relation.target_entity_name, relation.target_entity))
+    setRelCardinality(({ ONE_TO_ONE: '1:1', ONE_TO_MANY: '1:N', MANY_TO_ONE: 'N:1', MANY_TO_MANY: 'N:M' } as Record<string, string>)[relation.cardinality] ?? (relation.cardinality || '1:N'))
+    setRelLabel(relation.label || relation.name || '')
+    setRelDescription(relation.description ?? '')
     setRelModalOpen(true)
   }
 
@@ -1030,19 +1050,34 @@ function OntologyStudioPage() {
     const target = selectedOntology.entities.find((entity) => entity.name === relTarget)
     if (!source || !target) return
     const label = relLabel.trim() || 'references'
-    const name = `${relSource}_${label}_${relTarget}`
-    if (selectedOntology.relationships.some((relation) => relation.name?.toLowerCase() === name.toLowerCase())) {
+    const relations = selectedOntology.relationships
+    const index = editingRel?.id ? relations.findIndex(relation => relation.relationship_id === editingRel.id) : editingRel?.index ?? -1
+    const existing = relations[index]
+    if (editingRel && (editingRel.ontologyId !== selectedOntology.ontology_version_id || !existing)) {
+      notify('This relationship changed. Reopen it from the graph.')
+      setRelModalOpen(false)
+      return
+    }
+    const name = existing?.name || `${relSource}_${label}_${relTarget}`
+    if (relations.some((relation, current) => current !== index && relation.name?.toLowerCase() === name.toLowerCase())) {
       notify('This relationship already exists.')
       return
     }
-    recordGraph({
-      ...selectedOntology,
-      relationships: [...selectedOntology.relationships, {
-        relationship_id: `rel-${crypto.randomUUID()}`, name, label,
+    const relationship = {
+        ...existing,
+        relationship_id: existing?.relationship_id || `rel-${crypto.randomUUID()}`, name, label,
         source_entity: relSource, source_entity_name: relSource, source_entity_id: source.entity_id,
         target_entity: relTarget, target_entity_name: relTarget, target_entity_id: target.entity_id,
-        cardinality: relCardinality, relation_type: 'ASSOCIATION',
-      }],
+        cardinality: relCardinality, relation_type: existing?.relation_type || 'ASSOCIATION',
+        description: relDescription.trim(),
+        ...(existing && ![existing.source_entity_id, existing.source_entity_name, existing.source_entity].some(ref => ref && (ref === source.entity_id || ref === source.name))
+          ? { source_attribute: undefined, source_attribute_name: undefined } : {}),
+        ...(existing && ![existing.target_entity_id, existing.target_entity_name, existing.target_entity].some(ref => ref && (ref === target.entity_id || ref === target.name))
+          ? { target_attribute: undefined, target_attribute_name: undefined } : {}),
+    }
+    recordGraph({
+      ...selectedOntology,
+      relationships: editingRel ? relations.map((relation, current) => current === index ? relationship : relation) : [...relations, relationship],
     })
     setRelModalOpen(false)
   }
@@ -1693,13 +1728,26 @@ function OntologyStudioPage() {
 
                                 return (
                                   <g
-                                    className="studio-graph-edge"
+                                    className="studio-graph-edge outline-offset-2 focus-visible:outline-primary"
+                                    role="button"
+                                    tabIndex={0}
+                                    aria-label={`Edit relationship ${edgeLabel} from ${src.name} to ${tgt.name}`}
+                                    onPointerDown={(event) => event.stopPropagation()}
+                                    onClick={(event) => { event.stopPropagation(); openEditRelationship(rIdx) }}
+                                    onKeyDown={(event) => {
+                                      if (event.key !== 'Enter' && event.key !== ' ') return
+                                      event.preventDefault()
+                                      event.stopPropagation()
+                                      openEditRelationship(rIdx)
+                                    }}
                                     data-highlighted={highlighted}
                                     key={
                                       rel.relationship_id ||
                                       `${sIdx}-${tIdx}-${rIdx}`
                                     }
                                   >
+                                    <title>{`Edit ${src.name} → ${tgt.name}`}</title>
+                                    <path d={d} fill="none" stroke="transparent" strokeWidth={16} style={{ pointerEvents: 'stroke' }} className="cursor-pointer" />
                                     <path
                                       d={d}
                                       fill="none"
@@ -1720,6 +1768,7 @@ function OntologyStudioPage() {
                                       markerEnd="url(#arrow)"
                                     />
                                     {!!badgeText && <g
+                                      className="pointer-events-auto cursor-pointer"
                                       transform={`translate(${midX}, ${midY})`}
                                     >
                                       <rect
@@ -2380,7 +2429,7 @@ function OntologyStudioPage() {
         <ModalShell onClose={() => setRelModalOpen(false)}>
           <form onSubmit={saveRelationshipModal} className="w-full max-w-md">
             <ModalHeader
-              title="Add relationship"
+              title={editingRel ? 'Edit relationship' : 'Add relationship'}
               subtitle="Connect two entities with directional cardinality."
               onClose={() => setRelModalOpen(false)}
             />
@@ -2406,7 +2455,7 @@ function OntologyStudioPage() {
                   <CustomSelect
                     value={relCardinality}
                     onChange={setRelCardinality}
-                    options={['1:1', '1:N', 'N:1', 'N:M']}
+                    options={[...new Set(['1:1', '1:N', 'N:1', 'N:M', relCardinality])]}
                   />
                 </Field>
                 <Field label="Relation Label">
@@ -2419,10 +2468,14 @@ function OntologyStudioPage() {
                   />
                 </Field>
               </div>
+              <Field label="Description">
+                <textarea value={relDescription} onChange={(event) => setRelDescription(event.target.value)}
+                  className="min-h-20 w-full rounded-lg bg-muted/50 px-3 py-2 shadow-sm" />
+              </Field>
             </div>
             <ModalFooter
               onCancel={() => setRelModalOpen(false)}
-              submitLabel="Add Relationship"
+              submitLabel={editingRel ? 'Save relationship' : 'Add relationship'}
             />
           </form>
         </ModalShell>
